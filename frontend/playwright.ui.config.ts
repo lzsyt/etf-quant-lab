@@ -8,6 +8,7 @@ export default defineConfig({
     "forward.spec.ts",
     "intelligence.spec.ts",
     "gold.spec.ts",
+    "research.spec.ts",
     "agent-token.spec.ts",
     "funds.spec.ts",
     "forecast.spec.ts",

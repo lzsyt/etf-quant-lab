@@ -2,6 +2,7 @@
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import { api, money, percent, time, quantAlgorithm, type Row } from "../api";
 import Chart from "../components/Chart.vue";
+import ResearchChat from "../components/ResearchChat.vue";
 import DataTable from "../components/DataTable.vue";
 
 const data = ref<Row>({});
@@ -624,6 +625,10 @@ onMounted(load);
             点击记录回查当时的输入与版本；到期后追加评估，原预测保持不变。
           </p>
         </section>
+      </el-tab-pane>
+
+      <el-tab-pane label="研究问答" name="research" lazy>
+        <ResearchChat gold-only />
       </el-tab-pane>
 
       <el-tab-pane label="宏观与12个月情景" name="scenarios">

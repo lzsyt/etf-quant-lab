@@ -10,7 +10,9 @@ from datetime import UTC, datetime
 from etf_ai.forecast import ForecastAnalysisRequest, analyze_forecast, quote_forecast
 from etf_ai.forward import ForwardAnalysisRequest, analyze_forward, quote_forward
 from etf_ai.fund import FundAnalysisRequest, analyze_fund, quote_fund
+from etf_ai.fund_research import FundResearchRequest, ask_fund_research
 from etf_ai.gold import GoldAnalysisRequest, analyze_gold, quote_gold
+from etf_ai.gold_research import GoldResearchRequest, ask_gold_research
 from etf_ai.gpt import GptReviewRequest, analyze_gpt, quote_gpt
 from etf_ai.model_settings import (
     ModelSettingsRequest,
@@ -21,6 +23,7 @@ from etf_ai.model_settings import (
 from etf_ai.news import collect_news
 from etf_ai.providers import analyze, quote
 from etf_ai.schemas import AnalysisRequest
+from etf_ai.stock_research import StockQuestion, ask_stock_research
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.exceptions import RequestValidationError
 
@@ -350,6 +353,24 @@ def gold_train(request: GoldTrainRequest):
 def gold_predict(request: GoldPredictRequest):
     """独立63/126交易日研究推理，由Java事务冻结原始输出。"""
     return predict_gold(request)
+
+
+@app.post("/gold/research/ask", dependencies=[Depends(authorize)])
+def gold_research_ask(request: GoldResearchRequest):
+    """只接受内部认证请求，使用 Java 提供的同口径黄金冻结证据回复。"""
+    return ask_gold_research(request)
+
+
+@app.post("/research/funds/answer", dependencies=[Depends(authorize)])
+def fund_research_answer(request: FundResearchRequest):
+    """使用内部基金服务提供的真实净值和冻结预测回答问题。"""
+    return ask_fund_research(request)
+
+
+@app.post("/research/stocks/ask", dependencies=[Depends(authorize)])
+def stock_research_ask(request: StockQuestion):
+    """验证内部调用身份后，读取指定股票、市场基准和公司公告。"""
+    return ask_stock_research(request)
 
 
 @app.post("/analysis/gold/quote", dependencies=[Depends(authorize)])

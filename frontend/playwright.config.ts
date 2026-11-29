@@ -7,6 +7,7 @@ export default defineConfig({
     "forward.spec.ts",
     "intelligence.spec.ts",
     "gold.spec.ts",
+    "research.spec.ts",
   ],
   timeout: 300000,
   workers: 1,

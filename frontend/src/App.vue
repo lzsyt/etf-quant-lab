@@ -9,6 +9,7 @@ const mainItems = [
   ["/forecast", "预测工作台", "01"],
   ["/validation", "预测验证", "02"],
   ["/system", "系统管理", "03"],
+  ["/research", "投资研究", "04"],
 ];
 const username = ref("admin"),
   password = ref(""),
@@ -50,6 +51,7 @@ async function savePassword() {
 }
 /** 统一工作台与验证页共享筛选；系统页往返也保留已选择的资产。 */
 function navigation(path: string) {
+  if (path === "/research") return { path };
   const query = route.path.startsWith("/funds/")
     ? {
         asset: route.query.fund || "460300",

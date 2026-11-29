@@ -248,6 +248,138 @@ public class ForecastService {
         return result;
     }
 
+    /** 黄金问答按方案读取一条精简冻结结果；追问精确记录时仍限制资产、期限、模式和算法。 */
+    public JsonNode goldResearchPrediction(String model, String source, UUID recordId) {
+        if (!List.of("LIGHTGBM", "XGBOOST").contains(model)) {
+            throw new IllegalArgumentException("不支持的黄金模型");
+        }
+        Selection selection = selection("Au99.99", "GOLD_BENCHMARK_RETURN", 63, "REAL");
+        ReadQuery candidates = readQuery(selection, null);
+        // 列表投影已剔除原始输入大字段。先按算法和真实输出过滤，再限一条，另一个算法的频繁运行不会挤掉它。
+        String sql =
+                """
+                select payload::text from (%s) frozen
+                where eval_scheme=? and eval_independent
+                and coalesce(eval_model,'') not in ('','UNKNOWN')
+                and coalesce(eval_protocol,'') not in ('','UNKNOWN')
+                and ((payload->>'source'='gold'
+                    and coalesce(payload#>>'{record,details,algorithm}','lightgbm')=?
+                    and payload#>>'{record,details,median_return}' is not null)
+                  or (payload->>'source'='unified'
+                    and payload#>>'{record,details,status}'='FROZEN'
+                    and payload#>>'{record,details,role}'='PREDICTOR'
+                    and payload#>>'{record,details,output,point_return}' is not null))
+                """
+                        .formatted(candidates.sql());
+        List<Object> args = new ArrayList<>(candidates.args());
+        args.add("GOLD_" + model);
+        args.add(model.toLowerCase(java.util.Locale.ROOT));
+        if (recordId != null) {
+            sql += " and id=? and payload->>'source'=?";
+            args.add(recordId);
+            args.add(source);
+        }
+        sql += " order by generated_at desc,id desc limit 1";
+        List<JsonNode> rows =
+                store.db.query(sql, (rs, n) -> store.decode(rs.getString(1)), args.toArray());
+        if (rows.isEmpty()) {
+            return store.json.nullNode();
+        }
+        JsonNode row = rows.get(0);
+        JsonNode record = normalize(row.path("source").asText(), row, selection);
+        ObjectNode prediction = store.json.createObjectNode();
+        for (String field :
+                List.of(
+                        "id",
+                        "source",
+                        "model_version",
+                        "target_version",
+                        "anchor_date",
+                        "target_date",
+                        "data_cutoff",
+                        "generated_at")) {
+            prediction.set(field, record.get(field));
+        }
+        for (String field :
+                List.of("point_return", "probability_up", "interval_lower", "interval_upper")) {
+            prediction.set(field, record.path("output").get(field));
+        }
+        if ("gold".equals(row.path("source").asText())) {
+            JsonNode raw = row.path("record").path("details");
+            prediction.set("reference_price", raw.get("reference_price"));
+            prediction.set("point_price", raw.get("median_price"));
+        }
+        return prediction;
+    }
+
+    /** 基金问答只读两种独立量化预测。按原来源主键追问时，始终保留该基金、目标与期限的约束。 */
+    public List<JsonNode> fundResearchPredictions(
+            String asset, int horizon, String source, UUID id, boolean review) {
+        String target = horizon == 5 ? "FUND_NAV_UP" : "FUND_NAV_CHANGE";
+        Selection selected = selection(asset, target, horizon, "REAL");
+        if ((id == null) != (source == null)
+                || (source != null && !List.of("fund", "unified").contains(source))) {
+            throw new IllegalArgumentException("基金预测引用需要同时指定原来源和记录编号");
+        }
+        if (id != null && "fund".equals(source) && horizon == 5) {
+            return List.of();
+        }
+        ReadQuery base =
+                "unified".equals(source) ? unifiedQuery(selected, id) : readQuery(selected, id);
+        // 先筛选真实输出和独立量化身份，再在每个算法内排序。原生旧 LightGBM 允许省略算法字段。
+        String sql =
+                """
+                with candidates as (
+                    select payload, id, generated_at, eval_scheme,
+                        row_number() over (partition by eval_scheme
+                                           order by generated_at desc,id desc) as pos
+                    from (%s) raw
+                    where eval_independent and eval_scheme in ('FUND_LIGHTGBM','FUND_XGBOOST')
+                    and coalesce(eval_model,'') not in ('','UNKNOWN')
+                    and coalesce(eval_protocol,'') not in ('','UNKNOWN')
+                    and ((payload->>'source'='fund'
+                        and coalesce(payload#>>'{record,details,algorithm}','lightgbm')
+                            in ('lightgbm','xgboost')
+                        and payload#>>'{record,details,points,0,point_return}' is not null)
+                        or (payload->>'source'='unified' and payload#>>'{record,details,status}'='FROZEN'
+                        and payload#>>'{record,details,scheme}'=eval_scheme
+                        and (payload#>'{record,details,output}')->>? is not null))
+                )
+                select payload::text from candidates where pos=1
+                """
+                        .formatted(base.sql());
+        List<Object> args = new ArrayList<>(base.args());
+        args.add(horizon == 5 ? "probability_up" : "point_return");
+        if (review && id == null) {
+            // 到期记录须经与预测工作台相同的资格校验；保留最新记录，只在发现合格复盘时替换。
+            sql += " or payload#>>'{actual,actual_return}' is not null";
+        }
+        sql += " order by generated_at desc,id desc";
+        Map<String, JsonNode> chosen = new LinkedHashMap<>();
+        store.db.query(
+                sql,
+                rs -> {
+                    JsonNode row = store.decode(rs.getString(1));
+                    JsonNode record = normalize(row.path("source").asText(), row, selected);
+                    String scheme = record.path("scheme").asText();
+                    JsonNode previous = chosen.get(scheme);
+                    if (previous == null
+                            || (review && !reviewable(previous) && reviewable(record))) {
+                        chosen.put(scheme, record);
+                    }
+                },
+                args.toArray());
+        return List.copyOf(chosen.values());
+    }
+
+    /** 只认同一记录的真实评价终点，预测本身附带的预计到期日期不能作为已实现结果。 */
+    private boolean reviewable(JsonNode record) {
+        JsonNode actual = record.path("evaluation");
+        return record.path("evaluation_eligible").asBoolean()
+                && actual.hasNonNull("actual_return")
+                && (actual.hasNonNull("actual_target_date") || actual.hasNonNull("target_date"));
+    }
+
     /** 详情筛选与主键在同一SQL内核验，拒绝跨资产或跨模式历史链接。 */
     public JsonNode detail(
             String source, UUID id, String asset, String target, int horizon, String mode) {

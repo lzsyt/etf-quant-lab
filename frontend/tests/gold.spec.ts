@@ -590,3 +590,116 @@ test("手机布局可读且黄金首页及成本表不横向溢出", async ({ pa
     ),
   ).toBe(true);
 });
+
+test("黄金研究问答按轮保存冻结记录，追问携带上下文，限期和失败状态可见", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const overviewWrites = await mockGold(page, fixture());
+  const evidence = {
+    asset: "Au99.99",
+    target: "GOLD_BENCHMARK_RETURN",
+    horizon: 63,
+    mode: "REAL",
+    models: [
+      {
+        model: "LIGHTGBM",
+        prediction: {
+          id: "fixture-63",
+          source: "gold",
+          anchor_date: "2026-10-23",
+          generated_at: "2026-10-23T09:00:00Z",
+        },
+        evaluation: { evaluated_samples: 0 },
+      },
+      { model: "XGBOOST", prediction: null, evaluation: null },
+    ],
+  };
+  const context = {
+    horizon: 63,
+    records: { LIGHTGBM: { source: "gold", id: "fixture-63" } },
+  };
+  const requests: Record<string, unknown>[] = [];
+  let releaseFirst!: () => void;
+  const firstRequest = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  await page.route("**/api/gold/research/ask", async (route) => {
+    requests.push(route.request().postDataJSON());
+    if (requests.length === 1) {
+      await firstRequest;
+      await route.fulfill({
+        json: {
+          status: "UNAVAILABLE",
+          answer: "订阅解读暂不可用。本轮保留冻结证据。",
+          context,
+          evidence,
+        },
+      });
+    } else if (requests.length === 2) {
+      await route.fulfill({
+        json: {
+          status: "LIMITED",
+          answer: "尚无两周同期限模型结果。",
+          context: { horizon: 10 },
+          evidence: { ...evidence, models: [] },
+        },
+      });
+    } else {
+      await route.fulfill({
+        status: 503,
+        json: { message: "研究服务暂时离线" },
+      });
+    }
+  });
+
+  await page.goto("/#/gold");
+  await page.getByRole("tab", { name: "研究问答", exact: true }).click();
+  const input = page.getByRole("textbox", { name: "研究问题" });
+  const send = page.getByRole("button", { name: "发送问题" });
+  await expect(send).toBeDisabled();
+  expect(requests).toEqual([]);
+  await input.fill("黄金未来 63 个交易日怎么看？");
+  await send.click();
+  await expect(send).toBeDisabled();
+  await expect(page.getByRole("status")).toContainText("正在查询证据");
+  releaseFirst();
+
+  const answers = page.getByTestId("gold-research-answer");
+  await expect(answers).toHaveCount(1);
+  await expect(answers.first()).toContainText("研究解读暂不可用");
+  await expect(answers.first()).toContainText("0 条");
+  await expect(answers.first()).toContainText("尚无对应预测记录");
+  const record = answers
+    .first()
+    .getByRole("link", { name: /LightGBM 原始预测记录/ });
+  const recordQuery = new URLSearchParams(
+    (await record.getAttribute("href"))!.split("?")[1],
+  );
+  expect(recordQuery.get("record")).toBe("gold:fixture-63");
+  expect(recordQuery.get("horizon")).toBe("63");
+
+  await input.fill("那两周呢？");
+  await send.click();
+  await expect(answers).toHaveCount(2);
+  await expect(answers.last()).toContainText("证据有限");
+  await expect(answers.last().getByRole("link")).toHaveCount(0);
+  expect(requests).toEqual([
+    { question: "黄金未来 63 个交易日怎么看？" },
+    { question: "那两周呢？", context },
+  ]);
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= window.innerWidth + 1,
+    ),
+  ).toBe(true);
+
+  await input.fill("请再查一次");
+  await send.click();
+  await expect(page.getByTestId("gold-research-error")).toContainText(
+    "研究服务暂时离线",
+  );
+  await expect(input).toHaveValue("请再查一次");
+  await expect(answers).toHaveCount(2);
+  expect(overviewWrites).toEqual([]);
+});

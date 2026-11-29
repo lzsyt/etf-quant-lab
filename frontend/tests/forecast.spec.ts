@@ -2,7 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { mkdirSync } from "node:fs";
 const evidenceDir =
   process.env.ETF_UI_EVIDENCE_DIR ||
-  "/home/developer/.codex/workspaces/etf-quant-lab/output/forecast-v2-ui-20261029";
+  "test-results/forecast-evidence";
 
 const fundTarget = {
   id: "FUND_NAV_CHANGE",
@@ -387,7 +387,7 @@ test("统一首页覆盖七资产与原生目标期限，主导航保留同一�
   await expect(page).toHaveURL(/#\/forecast$/);
   await expect(
     page.getByRole("navigation", { name: "主导航" }).getByRole("link"),
-  ).toHaveCount(3);
+  ).toHaveCount(4);
   await expect(
     page.getByRole("combobox", { name: "研究资产" }).locator("option"),
   ).toHaveCount(7);

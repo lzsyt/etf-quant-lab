@@ -8,6 +8,15 @@ import "./style.css";
 
 const routes = [
   { path: "/", redirect: "/forecast" },
+  {
+    path: "/research",
+    component: () => import("./components/ResearchChat.vue"),
+    meta: {
+      title: "投资研究",
+      subtitle:
+        "查询场外基金净值与预测、黄金走势和个股表现，比较自选股与观察价的距离。",
+    },
+  },
   ...[
     [
       "forecast",

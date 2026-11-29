@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { mkdirSync } from "node:fs";
 const output =
-  "/home/developer/.codex/workspaces/etf-quant-lab/output/ledger-retirement-20261029";
+  "test-results/fund-evidence";
 const fundNames: Record<string, string> = {
   "460300": "华泰柏瑞沪深300ETF联接A",
   "007169": "易方达中债1–3年国开行债券指数A",
@@ -182,9 +182,11 @@ test("旧书签保留基金上下文，浏览零写入且不再出现第二套�
     page.getByRole("button", { name: "公开资料标题" }),
   ).toBeVisible();
   await expect(page.locator(".research-menu")).toHaveCount(0);
+  const navigation = page.getByRole("navigation", { name: "主导航" });
+  await expect(navigation.getByRole("link")).toHaveCount(4);
   await expect(
-    page.getByRole("navigation", { name: "主导航" }).getByRole("link"),
-  ).toHaveCount(3);
+    navigation.getByRole("link", { name: "投资研究" }),
+  ).toHaveAttribute("href", /#\/research$/);
   await expect(
     page.getByRole("link", { name: "预测工作台", exact: true }),
   ).toHaveAttribute("href", /asset=007169/);

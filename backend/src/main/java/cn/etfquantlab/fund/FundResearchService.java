@@ -69,17 +69,11 @@ public class FundResearchService {
                                 + "when '007169' then 2 else 3 end");
         for (JsonNode item : funds) {
             ObjectNode fund = (ObjectNode) item;
-            List<JsonNode> observations =
-                    rows(
-                            "select details::text from fund_nav_observation where fund_code=? "
-                                    + "and nature='REAL' and quality_status in ('VALID','WARNING') "
-                                    + "order by nav_date desc,revision desc,first_observed_at desc limit 1",
-                            item.path("code").asText());
-            JsonNode latest = observations.isEmpty() ? null : observations.get(0);
+            ObjectNode latest = latestNavEvidence(item.path("code").asText());
             fund.put("nature", "REAL");
-            fund.put("latest_nav", latest == null ? null : latest.path("unit_nav").asText());
-            fund.put("nav_date", latest == null ? null : latest.path("nav_date").asText());
-            fund.put("nav_status", displayNavStatus(item.path("code").asText(), latest));
+            fund.set("latest_nav", latest.get("unit_nav"));
+            fund.set("nav_date", latest.get("nav_date"));
+            fund.set("nav_status", latest.get("nav_status"));
             fund.set(
                     "warnings",
                     store.json.valueToTree(
@@ -105,6 +99,28 @@ public class FundResearchService {
                                 + "'updated_at',updated_at)::text from task_execution "
                                 + "where task_type like 'FUND_%' and task_type<>'FUND_COMPARE' "
                                 + "order by updated_at desc limit 30"));
+    }
+
+    /** 目录与问答共用最近一条真实净值。来源链接取自该次观测，保留净值所属日期和每份净值。 */
+    ObjectNode latestNavEvidence(String code) {
+        String sql =
+                """
+                select jsonb_build_object('asset', f.code, 'name', f.name,
+                    'observation', n.details)::text
+                from fund_instrument f left join lateral (
+                    select details from fund_nav_observation where fund_code=f.code
+                    and nature='REAL' and quality_status in ('VALID','WARNING')
+                    order by nav_date desc, revision desc, first_observed_at desc limit 1
+                ) n on true where f.code=?
+                """;
+        ObjectNode row = (ObjectNode) rows(sql, code).get(0);
+        JsonNode observation = row.remove("observation");
+        JsonNode latest = observation.isNull() ? null : observation;
+        row.put("unit_nav", latest == null ? null : latest.path("unit_nav").asText(null));
+        row.put("nav_date", latest == null ? null : latest.path("nav_date").asText(null));
+        row.put("source_url", latest == null ? null : latest.path("source_url").asText(null));
+        row.put("nav_status", displayNavStatus(code, latest));
+        return row;
     }
 
     /** 读取逐日当前修订，原版本继续存在且冻结预测仍使用原快照。 */
