@@ -11,12 +11,8 @@ $deployUser = Get-LocalUser etfdeploy -ErrorAction SilentlyContinue
 if ($deployUser) { Invoke-Checked 'icacls.exe' @($destination, '/grant', "*$($deployUser.SID.Value):(OI)(CI)M") }
 Copy-Item "$Root\config\runtime.json" "$destination\runtime.json"
 if (Test-Path "$Root\app\current.json") { Copy-Item "$Root\app\current.json" "$destination\current.json" }
-$env:PGPASSWORD = $env:ETF_DB_PASSWORD
-try {
-    Invoke-Checked "$Root\runtime\pgsql\bin\pg_dump.exe" @('-h','127.0.0.1','-p','55432','-U','etf_app',
-        '-d','etf_quant_lab','-Fc','-f',"$destination\database.dump")
-    Invoke-Checked "$Root\runtime\pgsql\bin\pg_restore.exe" @('--list',"$destination\database.dump")
-} finally { Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue }
+# 发布回退副本只包含应用、配置和模型。
+# 不创建database.dump，也不读取数据库口令或把应用副本标记为数据库恢复点。
 # 版本化模型必须连同序列化工件与冻结输入备份，不能只保存JSON元数据。
 $modelDestination = "$destination\models"
 New-Item -ItemType Directory -Force $modelDestination | Out-Null
@@ -49,12 +45,12 @@ $artifacts = @(Get-ChildItem $modelDestination -File -Recurse | ForEach-Object {
 })
 Write-Utf8Json "$destination\backup-manifest.json" @{
     created_at=(Get-Date).ToUniversalTime().ToString('o');
-    database_sha256=(Get-FileHash "$destination\database.dump" -Algorithm SHA256).Hash;
+    database_included=$false;
     model_artifacts=$artifacts;
     application_included=(Test-Path "$destination\application.zip");
     application_sha256=$(if (Test-Path "$destination\application.zip") {
         (Get-FileHash "$destination\application.zip" -Algorithm SHA256).Hash
     } else { $null });
-    boundary='Database, application and all immutable research models. TLS/ACME credentials remain separately managed.'
+    boundary='Application, configuration and immutable research models only. Database contents are excluded. TLS/ACME credentials remain separately managed.'
 }
-Write-Output "Backup verified: $destination"
+Write-Output "Application backup verified (database excluded): $destination"

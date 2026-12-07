@@ -14,6 +14,7 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -27,6 +28,7 @@ public class ForecastRunService {
     private final Store store;
     private final TransactionTemplate tx;
     private final ForecastInputs inputs;
+    private final ForecastSnapshots snapshots;
     private final ForecastDeepSeek deepSeek;
     private final FundResearchService funds;
     private final GoldService gold;
@@ -49,6 +51,7 @@ public class ForecastRunService {
         this.store = store;
         this.tx = tx;
         this.inputs = inputs;
+        this.snapshots = new ForecastSnapshots(store);
         this.deepSeek = deepSeek;
         this.funds = funds;
         this.gold = gold;
@@ -145,6 +148,8 @@ public class ForecastRunService {
         JsonNode run = get(id);
         Instant cutoff = Instant.parse(run.path("cutoff_at").asText());
         for (Selection selection : selections(run.path("request"))) prepare(id, selection, cutoff);
+        // 同批每组共享输入只读取一次；缓存仅存活于本次执行，不读取随后更新的行情。
+        Map<String, ObjectNode> sharedInputs = new HashMap<>();
         for (JsonNode item :
                 rows(
                         "select row_to_json(i)::text from forecast_run_item i where run_id=? "
@@ -162,6 +167,14 @@ public class ForecastRunService {
             if (claimed == 0) continue;
             ((ObjectNode) item).put("claim_token", claim.toString());
             try {
+                if (item.hasNonNull("shared_snapshot_id")) {
+                    ObjectNode input = store.json.createObjectNode();
+                    input.setAll(
+                            sharedInputs.computeIfAbsent(
+                                    item.path("shared_snapshot_id").asText(), snapshots::load));
+                    input.setAll((ObjectNode) item.path("input_snapshot"));
+                    ((ObjectNode) item).set("input_snapshot", input);
+                }
                 // 分歧分析已停用；旧排队或租约恢复项也不能再报价、预留费用或调用模型。
                 if ("GPT_DISAGREEMENT".equals(item.path("scheme").asText())) {
                     finishItem(
@@ -347,10 +360,12 @@ public class ForecastRunService {
                                     selection.target(),
                                     selection.horizon())
                             > 0) return;
+                    UUID snapshotId = snapshots.save(frozen);
                     for (String scheme : schemes) {
                         store.db.update(
                                 "insert into forecast_run_item(id,run_id,asset,target,horizon,scheme,"
-                                        + "status,input_snapshot,error_code) values(?,?,?,?,?,?,?,?::jsonb,?)",
+                                        + "status,input_snapshot,error_code,shared_snapshot_id) "
+                                        + "values(?,?,?,?,?,?,?,'{}'::jsonb,?,?)",
                                 UUID.randomUUID(),
                                 runId,
                                 selection.asset(),
@@ -358,8 +373,8 @@ public class ForecastRunService {
                                 selection.horizon(),
                                 scheme,
                                 reason == null ? "QUEUED" : "BLOCKED",
-                                store.encode(frozen),
-                                reason);
+                                reason,
+                                snapshotId);
                     }
                 });
     }
@@ -548,8 +563,9 @@ public class ForecastRunService {
         result.put(
                 "explanation_status", ai ? "INDEPENDENT_PREDICTION_EVIDENCE" : "QUANT_INPUT_ONLY");
         ObjectNode evidence = result.putObject("evidence");
-        evidence.set(
-                "input",
+        snapshots.reference(
+                evidence,
+                item,
                 ai ? snapshot.path("news_request") : snapshot.path("quant_requests").path(scheme));
         evidence.set("result", raw);
         if (ai) {
@@ -610,7 +626,11 @@ public class ForecastRunService {
             }
             predictions.add(record);
         }
-        ObjectNode frozen = snapshot.deepCopy();
+        // 新执行项只追加本项的分歧输入，不把共享量化历史再次复制回执行项。
+        ObjectNode frozen =
+                item.hasNonNull("shared_snapshot_id")
+                        ? store.json.createObjectNode()
+                        : snapshot.deepCopy();
         frozen.set("review_request", request);
         int changed =
                 store.db.update(

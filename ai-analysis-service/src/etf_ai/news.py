@@ -28,6 +28,8 @@ ALLOWED_HOSTS = {
     "www.csrc.gov.cn",
     "www.stats.gov.cn",
     "www.mof.gov.cn",
+    "zwgls.mof.gov.cn",
+    "www.federalreserve.gov",
 }
 
 

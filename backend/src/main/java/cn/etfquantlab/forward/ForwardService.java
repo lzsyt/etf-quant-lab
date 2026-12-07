@@ -72,6 +72,11 @@ public class ForwardService {
 
     /** 串行日终严格遵循行情、到期/记账、模型、新闻、冻结依赖；初始化不收费。 */
     public synchronized Map<String, Object> run(boolean initialize) {
+        return run(initialize, true);
+    }
+
+    /** 夜间采集已有独立前置任务，日终直接使用已保存材料；人工入口保留主动采集。 */
+    public synchronized Map<String, Object> run(boolean initialize, boolean collectNews) {
         if (!enabled) {
             throw new IllegalArgumentException("新实验功能开关未启用");
         }
@@ -117,7 +122,11 @@ public class ForwardService {
         }
         JsonNode analysis;
         try {
-            JsonNode collected = news.collect();
+            JsonNode collected =
+                    collectNews
+                            ? news.collect()
+                            : store.json.valueToTree(
+                                    Map.of("status", "NIGHTLY_COLLECTION_ALREADY_SAVED"));
             report.put("news_collection", collected);
         } catch (RuntimeException error) {
             report.put(

@@ -56,6 +56,11 @@ public class DailyService {
 
     /** 时钟参数只决定日终执行窗口；预测生成与存档仍使用实际时刻，不回填历史。 */
     public Map<String, Object> run(Instant scheduledAt) {
+        return run(scheduledAt, true);
+    }
+
+    /** 夜间批次先完成共享采集，旧日终只读取已入库新闻，避免同晚再次访问来源。 */
+    public Map<String, Object> run(Instant scheduledAt, boolean collectNews) {
         Map<String, Object> report = new LinkedHashMap<>();
         try {
             report.put("calendar", market.syncCalendar());
@@ -136,7 +141,11 @@ public class DailyService {
         report.put("paper", settlements);
         report.put("reconciled", predictions.reconcile(day));
         try {
-            report.put("news", analysis.collect().path("sources"));
+            report.put(
+                    "news",
+                    collectNews
+                            ? analysis.collect().path("sources")
+                            : Map.of("status", "NIGHTLY_COLLECTION_ALREADY_SAVED"));
         } catch (RuntimeException error) {
             report.put(
                     "news",

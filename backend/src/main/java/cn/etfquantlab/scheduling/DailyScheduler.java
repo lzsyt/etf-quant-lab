@@ -7,11 +7,9 @@ import cn.etfquantlab.market.MarketService;
 import cn.etfquantlab.prediction.PredictionService;
 import java.time.Instant;
 import java.time.LocalDate;
-import java.time.LocalTime;
 import java.time.ZoneId;
 import java.util.Map;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 @Component
@@ -39,21 +37,32 @@ public class DailyScheduler {
         this.market = market;
     }
 
-    /** 只在已确认开市日17:30后入队；周末和官方休市不补旧任务或产生费用。 */
-    @Scheduled(fixedDelay = 60000, initialDelay = 90000)
+    /** 由统一夜间入口调用；ETF预测仍遵守官方交易日历。 */
     public void schedule() {
         schedule(Instant.now());
     }
 
     /** 可测试的调度时钟入口；真实运行仍由无参定时方法提供当前时刻。 */
     public void schedule(Instant scheduledAt) {
+        plan(scheduledAt, false);
+    }
+
+    /** 人工补跑直接准备统一预测资料；不借只允许交易日运行的旧模拟日终补造历史。 */
+    public void scheduleManual(Instant scheduledAt) {
+        plan(scheduledAt, true);
+    }
+
+    /** 自动保留旧日终；人工走既有SYNC/TRAIN入口，实际数据日期仍由执行时日历确定。 */
+    private void plan(Instant scheduledAt, boolean manual) {
         if (!enabled) {
             return;
         }
         var now = scheduledAt.atZone(ZoneId.of("Asia/Shanghai"));
-        if (now.toLocalTime().isBefore(LocalTime.of(17, 30))) {
+        if (now.getHour() != 23) {
             return;
         }
+        // 新闻每天采集一次，休市日也可供基金和黄金使用；其他领域使用同一持久键。
+        tasks.enqueueNightlyNews(now.toLocalDate());
         try {
             Boolean open = market.tradingDayStatus(now.toLocalDate());
             if (open == null) {
@@ -70,12 +79,13 @@ public class DailyScheduler {
             if (!latest.equals(now.toLocalDate())) {
                 throw new IllegalArgumentException("调度日期与最新已收盘交易日不符");
             }
-            if (forwardEnabled) {
+            if (forwardEnabled && !manual) {
                 // 新实验在单一任务内先行情再训练，旧策略只保留历史，不抢先训练或额外收费。
-                tasks.enqueue(
+                tasks.enqueueNightly(
                         "FORWARD_EOD",
                         store.json.valueToTree(Map.of()),
-                        ForwardService.EXPERIMENT + ":" + ForwardRules.VERSION + ":" + latest);
+                        ForwardService.EXPERIMENT + ":" + ForwardRules.VERSION + ":" + latest,
+                        latest);
                 enqueueUnified(latest);
                 return;
             }
@@ -83,7 +93,7 @@ public class DailyScheduler {
                 // 统一预测默认使用开盘到开盘目标，准备对应模型后再预测，不启动旧收盘实验。
                 for (String asset : java.util.List.of("510300", "510500", "159915")) {
                     for (String action : java.util.List.of("SYNC", "TRAIN")) {
-                        tasks.enqueue(
+                        tasks.enqueueNightly(
                                 "FORECAST_PREPARE",
                                 store.json.valueToTree(
                                         Map.of(
@@ -97,9 +107,11 @@ public class DailyScheduler {
                                                 "REAL",
                                                 "action",
                                                 action)),
-                                "market-prepare:" + latest + ":" + asset + ":" + action);
+                                "market-prepare:" + latest + ":" + asset + ":" + action,
+                                latest);
                     }
-                    tasks.enqueueForecast(asset, "ETF_FORWARD_OPEN", 1, "market:" + latest);
+                    tasks.enqueueNightlyForecast(
+                            asset, "ETF_FORWARD_OPEN", 1, "market:" + latest, latest);
                     enqueueClose(asset, latest);
                 }
                 return;
@@ -120,7 +132,7 @@ public class DailyScheduler {
                                         horizon,
                                         java.sql.Date.valueOf(latest.minusDays(30)));
                         if (fresh == 0) {
-                            tasks.enqueue(
+                            tasks.enqueueNightly(
                                     "TRAIN",
                                     store.json.valueToTree(
                                             Map.of(
@@ -141,12 +153,14 @@ public class DailyScheduler {
                                             + ":"
                                             + algorithm
                                             + ":"
-                                            + horizon);
+                                            + horizon,
+                                    latest);
                         }
                     }
                 }
             }
-            tasks.enqueue("EOD", store.json.valueToTree(Map.of()), "daily:" + latest);
+            tasks.enqueueNightly(
+                    "EOD", store.json.valueToTree(Map.of()), "daily:" + latest, latest);
             enqueueUnified(latest);
         } catch (IllegalArgumentException error) {
             // 日历未知时停止，不靠工作日猜测、不把旧行情日补成收费日终。
@@ -164,7 +178,7 @@ public class DailyScheduler {
     private void enqueueUnified(LocalDate day) {
         if (!tasks.unifiedEnabled()) return;
         for (String asset : java.util.List.of("510300", "510500", "159915")) {
-            tasks.enqueueForecast(asset, "ETF_FORWARD_OPEN", 1, "market:" + day);
+            tasks.enqueueNightlyForecast(asset, "ETF_FORWARD_OPEN", 1, "market:" + day, day);
             enqueueClose(asset, day);
         }
     }
@@ -172,7 +186,7 @@ public class DailyScheduler {
     /** 旧行情任务完成后补齐中期工件与预测；各期限有独立业务键，轮询不会重复训练。 */
     private void enqueueClose(String asset, LocalDate day) {
         for (int horizon : java.util.List.of(20, 60)) {
-            tasks.enqueue(
+            tasks.enqueueNightly(
                     "FORECAST_PREPARE",
                     store.json.valueToTree(
                             Map.of(
@@ -186,8 +200,9 @@ public class DailyScheduler {
                                     "REAL",
                                     "action",
                                     "TRAIN")),
-                    "close-prepare:" + day + ":" + asset + ":" + horizon);
-            tasks.enqueueForecast(asset, "ETF_CLOSE_RETURN", horizon, "market:" + day);
+                    "close-prepare:" + day + ":" + asset + ":" + horizon,
+                    day);
+            tasks.enqueueNightlyForecast(asset, "ETF_CLOSE_RETURN", horizon, "market:" + day, day);
         }
     }
 }

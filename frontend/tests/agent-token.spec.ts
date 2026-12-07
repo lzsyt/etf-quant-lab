@@ -48,3 +48,44 @@ test("管理员生成、关闭和撤销只读令牌", async ({ page }) => {
   await page.getByRole("button", { name: "确定" }).click();
   await expect(page.getByText("已撤销", { exact: true })).toBeVisible();
 });
+
+test("夜间补跑取消不提交，确认只提交一次并展示真实批次", async ({ page }) => {
+  let submissions = 0;
+  await page.route("**/api/**", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    let body: unknown = {};
+    if (path === "/api/auth/me") body = { username: "admin" };
+    else if (path === "/api/auth/csrf")
+      body = { header: "X-CSRF-TOKEN", token: "test-csrf" };
+    else if (path === "/api/system/nightly/run") {
+      submissions++;
+      body = {
+        nightly_date: "2026-11-13",
+        released: 32,
+        tasks: [{ status: "QUEUED", count: 32 }],
+      };
+    } else if (
+      ["/api/tasks", "/api/system/audit", "/api/agent-tokens"].includes(path)
+    )
+      body = [];
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(body),
+    });
+  });
+  await page.goto("/#/system");
+  await page
+    .getByRole("button", { name: "补跑最近夜间任务", exact: true })
+    .click();
+  await page.getByRole("button", { name: "取消", exact: true }).click();
+  expect(submissions).toBe(0);
+  await page
+    .getByRole("button", { name: "补跑最近夜间任务", exact: true })
+    .click();
+  await page.getByRole("button", { name: "立即补跑", exact: true }).click();
+  await expect(page.getByRole("status")).toContainText(
+    "2026-11-13 夜间批次已提交",
+  );
+  expect(submissions).toBe(1);
+});

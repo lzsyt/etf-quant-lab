@@ -8,7 +8,7 @@ import uuid
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from itertools import pairwise
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -24,12 +24,18 @@ from xgboost import XGBClassifier, XGBRegressor
 
 from etf_quant.forward_models import probability_diagnostics
 from etf_quant.fund_data import FundCode, FundObservation, canonical_hash
+from etf_quant.model_validation import (
+    CALIBRATION_POLICY,
+    positive_calibrator,
+    rolling_splits,
+)
 from etf_quant.models import estimator, logit
 
 FEATURES = ["return_5", "return_20", "return_60", "vol_20", "vol_60", "drawdown_60"]
 FEATURE_VERSION = "fund-nav-trend-vol-drawdown-v1"
 TARGET_VERSION = "fund-nav-change-20-60-v1"
 SHORT_TARGET_VERSION = "fund-nav-up-5-v1"
+TRAINING_VERSION = "fund-production-refit-monotone-v2"
 TRAIN_LOCK = threading.Lock()
 MODEL_FAMILIES = {
     "lightgbm": "FUND_NAV_LGBM_REGRESSOR",
@@ -193,6 +199,8 @@ def evaluation_metrics(actual, predicted, training_mean, horizon):
         "zero_return_mae": str(float(np.mean(np.abs(actual)))),
         "training_mean_mae": str(float(np.mean(np.abs(actual - training_mean)))),
         "direction_accuracy": str(float(np.mean((actual > 0) == (predicted > 0)))),
+        "always_up_accuracy": str(float(np.mean(actual > 0))),
+        "always_non_up_accuracy": str(float(np.mean(actual <= 0))),
         "observations_are_independent": False,
         "overlap_warning": "OVERLAPPING_HORIZON_LABELS",
     }
@@ -203,17 +211,26 @@ def artifact_root():
     return Path(os.getenv("ETF_MODEL_DIR", ".runtime/models")).resolve() / "fund-nav"
 
 
-def save_fund_artifact(model, metadata, calibrator=None):
-    """每个目标和算法另存不可变工件，XGBoost保持跨平台原生JSON格式。"""
+def save_fund_artifact(
+    model, metadata, calibrator=None, evaluation_model=None, evaluation_calibrator=None
+):
+    """生产与评估模型在同一不可变工件中分开保存，XGBoost均采用原生JSON。"""
     path = artifact_root() / (metadata["id"] + ".joblib")
     path.parent.mkdir(parents=True, exist_ok=True)
     artifact = {"metadata": metadata}
     if metadata["algorithm"] == "xgboost":
         artifact["model_json"] = bytes(model.get_booster().save_raw(raw_format="json"))
+        if evaluation_model is not None:
+            artifact["evaluation_model_json"] = bytes(
+                evaluation_model.get_booster().save_raw(raw_format="json")
+            )
     else:
         artifact["model"] = model
+        if evaluation_model is not None:
+            artifact["evaluation_model"] = evaluation_model
     if metadata["horizon"] == 5:
         artifact["calibrator"] = calibrator
+        artifact["evaluation_calibrator"] = evaluation_calibrator
     with path.open("xb") as handle:
         joblib.dump(artifact, handle)
     metadata["artifact_path"] = str(path)
@@ -252,52 +269,191 @@ def short_probability(model, frame, calibrator=None):
     return values
 
 
-def train_short_fund(request, frame, snapshot_hash, now):
-    """独立校准段拟合Platt，验证段选择RAW/Platt，最终测试从不参与模型选择。"""
-    fit, calibration, validation, test = probability_split(labels(frame, 5))
-    records = []
-    for algorithm in request.algorithms:
+def fund_range(section):
+    """记录真实参与拟合的净值锚点与成熟标签边界，空校准段明确为空。"""
+    return {
+        "samples": len(section),
+        "start": section.iloc[0]["nav_date"] if len(section) else None,
+        "end": section.iloc[-1]["nav_date"] if len(section) else None,
+        "last_label_date": section["target_date"].max() if len(section) else None,
+    }
+
+
+def select_short_candidate(fit, calibration, validation, algorithm):
+    """RAW与正向Platt仅由验证概率误差选型，不依据最终测试挑选训练窗口。"""
+    if fit["target_up"].nunique() < 2:
+        raise ValueError("SINGLE_CLASS_FIT")
+    model = estimator(algorithm, 42)
+    model.fit(fit[FEATURES], fit["target_up"])
+    calibrator, reason = positive_calibrator(
+        short_probability(model, calibration), calibration["target_up"]
+    )
+    candidates, reports = {}, {}
+    for scheme, fitted_calibrator in (("RAW", None), ("PLATT", calibrator)):
+        if scheme == "PLATT" and reason:
+            reports[scheme] = {"status": "SKIPPED", "reason": reason}
+            continue
+        report = probability_diagnostics(
+            validation["target_up"], short_probability(model, validation, fitted_calibrator)
+        )
+        reports[scheme] = {"status": "SUCCEEDED", "validation": report}
+        candidates[scheme] = fitted_calibrator
+    selected = min(
+        candidates,
+        key=lambda key: (
+            reports[key]["validation"]["brier_score"],
+            reports[key]["validation"]["log_loss"],
+            key != "RAW",
+        ),
+    )
+    return model, candidates[selected], selected, reports, reports[selected]["validation"]
+
+
+def production_short_model(sample, algorithm, scheme):
+    """选型冻结后重训可见成熟历史，最近校准段仍与树拟合严格隔离。"""
+    recent = sample
+    size = min(120, len(recent) // 5) if scheme == "PLATT" else 0
+    calibration = recent.iloc[-size:] if size else recent.iloc[:0]
+    fit = recent.iloc[:-size] if size else recent
+    if size:
+        fit = fit.loc[fit["target_date"] < calibration.iloc[0]["nav_date"]]
+    if fit["target_up"].nunique() < 2:
+        raise ValueError("PRODUCTION_SINGLE_CLASS_FIT")
+    model = estimator(algorithm, 42)
+    model.fit(fit[FEATURES], fit["target_up"])
+    calibrator, reason = None, None
+    if size:
+        calibrator, reason = positive_calibrator(
+            short_probability(model, calibration), calibration["target_up"]
+        )
+    if reason:
+        # 校准近期失效只能保留RAW，不把历史测试重新拿来挑选回退概率。
+        fit, calibration, scheme = recent, recent.iloc[:0], "RAW"
         model = estimator(algorithm, 42)
         model.fit(fit[FEATURES], fit["target_up"])
-        candidates = {"RAW": None}
-        reports = {}
-        # 校准段缺类时保留原始概率，并记录未校准原因，不能借用验证或测试标签。
-        if calibration["target_up"].nunique() == 2:
-            calibrator = LogisticRegression(random_state=42, max_iter=500)
-            calibrator.fit(logit(short_probability(model, calibration)), calibration["target_up"])
-            candidates["PLATT"] = calibrator
+    return model, calibrator, scheme, fit, calibration, reason
+
+
+def fund_walk_forward(sample, algorithm, horizon):
+    """三折完整重演过去选型、当时重训、后续评价，最终留出不进入任一折。"""
+    folds = []
+    for history, test in rolling_splits(sample, "nav_date", "target_date"):
+        evidence = {"history": fund_range(history), "test": fund_range(test)}
+        a, b = int(len(history) * 0.6), int(len(history) * 0.8)
+        if a < 100:
+            folds.append({**evidence, "status": "SKIPPED", "reason": "INSUFFICIENT_FIT_HISTORY"})
+            continue
+        fit = history.iloc[:a]
+        fit = fit.loc[fit["target_date"] < history.iloc[a]["nav_date"]]
+        validation = history.iloc[b:] if horizon == 5 else history.iloc[a:]
+        if len(fit) < 40:
+            folds.append({**evidence, "status": "SKIPPED", "reason": "INSUFFICIENT_PURGED_HISTORY"})
+            continue
+        if horizon == 5:
+            calibration = history.iloc[a:b]
+            calibration = calibration.loc[
+                calibration["target_date"] < validation.iloc[0]["nav_date"]
+            ]
+            try:
+                reference_model, reference_calibrator, scheme, _, _ = select_short_candidate(
+                    fit, calibration, validation, algorithm
+                )
+                model, calibrator, actual_scheme, production_fit, production_cal, reason = (
+                    production_short_model(history, algorithm, scheme)
+                )
+            except ValueError as error:
+                if str(error) not in ("SINGLE_CLASS_FIT", "PRODUCTION_SINGLE_CLASS_FIT"):
+                    raise
+                folds.append({**evidence, "status": "SKIPPED", "reason": str(error)})
+                continue
+            raw = short_probability(model, test)
+            report = probability_diagnostics(
+                test["target_up"], short_probability(model, test, calibrator), raw
+            )
+            detail = {
+                "selected_calibration": scheme,
+                "production_calibration": actual_scheme,
+                "production_calibration_reason": reason,
+                "production_calibration_range": fund_range(production_cal),
+                "raw_metrics": probability_diagnostics(test["target_up"], raw),
+                "frequency_baseline": probability_diagnostics(
+                    test["target_up"],
+                    np.full(len(test), float(production_fit["target_up"].mean())),
+                ),
+                "static_reference": probability_diagnostics(
+                    test["target_up"],
+                    short_probability(reference_model, test, reference_calibrator),
+                ),
+            }
         else:
-            reports["PLATT"] = {"status": "SKIPPED", "reason": "SINGLE_CLASS_CALIBRATION"}
+            production_fit = history
+            model = new_regressor(algorithm)
+            model.fit(production_fit[FEATURES], production_fit["target_return"])
+            report = evaluation_metrics(
+                test["target_return"],
+                model.predict(test[FEATURES]),
+                float(production_fit["target_return"].mean()),
+                horizon,
+            )
+            reference_model = new_regressor(algorithm)
+            reference_model.fit(fit[FEATURES], fit["target_return"])
+            detail = {
+                "static_reference": evaluation_metrics(
+                    test["target_return"],
+                    reference_model.predict(test[FEATURES]),
+                    float(fit["target_return"].mean()),
+                    horizon,
+                )
+            }
+        report.update(
+            approx_nonoverlapping_samples=len(test) // horizon,
+            observations_are_independent=False,
+            overlap_warning="OVERLAPPING_HORIZON_LABELS",
+        )
+        folds.append(
+            {
+                **evidence,
+                **detail,
+                "status": "SUCCEEDED",
+                "production_fit": fund_range(production_fit),
+                "metrics": report,
+            }
+        )
+    return folds
+
+
+def train_short_fund(request, frame, snapshot_hash, now):
+    """冻结历史选型和测试后，再独立训练生产模型；两套工件和日期不可混用。"""
+    sample = labels(frame, 5)
+    fit, calibration, validation, test = probability_split(sample)
+    records = []
+    for algorithm in request.algorithms:
+        model, selected_calibrator, selected, reports, val_report = select_short_candidate(
+            fit, calibration, validation, algorithm
+        )
         frequency = float(fit["target_up"].mean())
         baseline = probability_diagnostics(
             validation["target_up"], np.full(len(validation), frequency)
         )
-        for name, calibrator in candidates.items():
-            reports[name] = {
-                "status": "SUCCEEDED",
-                "validation": probability_diagnostics(
-                    validation["target_up"], short_probability(model, validation, calibrator)
-                ),
-            }
-        selected = min(
-            candidates,
-            key=lambda name: (
-                reports[name]["validation"]["brier_score"],
-                reports[name]["validation"]["log_loss"],
-                0 if name == "RAW" else 1,
-            ),
-        )
-        selected_calibrator = candidates[selected]
-        val_report = reports[selected]["validation"]
         # 单类验证虽能计算Brier，但不能作为已证明两类区分能力的依据。
         eligible = (
             validation["target_up"].nunique() == 2
             and val_report["brier_score"] < baseline["brier_score"]
             and val_report["log_loss"] < baseline["log_loss"]
         )
-        test_report = probability_diagnostics(
-            test["target_up"], short_probability(model, test, selected_calibrator)
-        )
+        raw_test = short_probability(model, test)
+        test_probabilities = short_probability(model, test, selected_calibrator)
+        test_report = probability_diagnostics(test["target_up"], test_probabilities, raw_test)
+        development = sample.loc[sample["target_date"] < test.iloc[0]["nav_date"]]
+        walk_forward = fund_walk_forward(development, algorithm, 5)
+        (
+            production_model,
+            production_calibrator,
+            production_scheme,
+            production_fit,
+            production_calibration,
+            production_reason,
+        ) = production_short_model(sample, algorithm, selected)
         reasons = ["NO_FORWARD_EVIDENCE", "NOT_TOTAL_RETURN", "NOT_STRICT_PIT"]
         if not eligible:
             reasons.append("VALIDATION_BASELINES_NOT_BEATEN")
@@ -324,9 +480,18 @@ def train_short_fund(request, frame, snapshot_hash, now):
             "target_basis": "NAV_CHANGE",
             "target_version": SHORT_TARGET_VERSION,
             "feature_version": FEATURE_VERSION,
+            "training_version": TRAINING_VERSION,
+            "prediction_model_role": "FUND_FORWARD_PRODUCTION",
+            "historical_predictions_model_role": "PURGED_HELD_OUT_EVALUATION",
             "generated_at": now.isoformat(),
             "fit_end_at": datetime.now(UTC).isoformat(),
-            "training_cutoff": fit.iloc[-1]["target_date"],
+            "training_cutoff": production_fit.iloc[-1]["target_date"],
+            "evaluation_training_cutoff": fit.iloc[-1]["target_date"],
+            "production_training_range": {
+                "fit": fund_range(production_fit),
+                "calibration": fund_range(production_calibration),
+            },
+            "production_training_policy": "EXPANDING_MATURED_HISTORY",
             "data_available_through": frame.iloc[-1]["nav_date"],
             "data_snapshot_id": snapshot_hash,
             "input_revisions": frame[["nav_date", "revision_hash", "first_observed_at"]].to_dict(
@@ -335,14 +500,18 @@ def train_short_fund(request, frame, snapshot_hash, now):
             "code_version": request.code_version,
             "validation_status": "RESEARCH_ONLY" if eligible else "FAILED",
             "adjustment_eligible": False,
-            "selection_policy": "VALIDATION_BRIER_LOGLOSS_RAW_OR_PLATT_V1",
+            "selection_policy": "VALIDATION_BRIER_LOGLOSS_MONOTONE_V2",
+            "calibration_policy": CALIBRATION_POLICY,
             "candidate_selected_on_validation": eligible,
-            "calibration_scheme": selected,
+            "calibration_scheme": production_scheme,
+            "evaluation_calibration_scheme": selected,
+            "production_calibration_reason": production_reason,
             "probability_validation_status": "HISTORICAL_ONLY",
             "reason_codes": reasons,
             "metrics": {
                 "validation": val_report,
                 "test": test_report,
+                "test_raw": probability_diagnostics(test["target_up"], raw_test),
                 "validation_frequency_baseline": baseline,
                 "test_frequency_baseline": probability_diagnostics(
                     test["target_up"], np.full(len(test), frequency)
@@ -350,7 +519,22 @@ def train_short_fund(request, frame, snapshot_hash, now):
                 "frequency_baseline": frequency,
                 "calibration_candidates": reports,
                 "selection_frozen_before_test": True,
+                "walk_forward": walk_forward,
             },
+            "oos_predictions": [
+                {
+                    "signal_date": row.nav_date,
+                    "target_date": row.target_date,
+                    "raw_probability": str(float(raw)),
+                    "probability": str(float(probability)),
+                    "actual_return": str(float(row.target_return)),
+                    "actual_up": bool(row.target_up),
+                    "evaluation_type": "HISTORICAL_OOS",
+                }
+                for row, raw, probability in zip(
+                    test.itertuples(), raw_test, test_probabilities, strict=True
+                )
+            ],
             "split": {
                 **{
                     f"{name}_{field}": value
@@ -373,7 +557,11 @@ def train_short_fund(request, frame, snapshot_hash, now):
             ),
             "feature_explanation_type": "GLOBAL_IMPORTANCE_NOT_CAUSAL",
         }
-        records.append(save_fund_artifact(model, metadata, selected_calibrator))
+        records.append(
+            save_fund_artifact(
+                production_model, metadata, production_calibrator, model, selected_calibrator
+            )
+        )
     return records
 
 
@@ -407,7 +595,8 @@ def train_funds(request: FundTrainRequest):
                         )
                 continue
             try:
-                train, validation, test = purged_split(labels(frame, horizon))
+                sample = labels(frame, horizon)
+                train, validation, test = purged_split(sample)
             except ValueError as error:
                 # 数据条件共同不满足时仍为每个计划算法分别返回缺口，不制造成功模型。
                 for algorithm in request.algorithms:
@@ -433,9 +622,15 @@ def train_funds(request: FundTrainRequest):
                 candidate_selected = float(val_result["mae"]) < min(
                     float(val_result["zero_return_mae"]), float(val_result["training_mean_mae"])
                 )
+                test_predictions = model.predict(test[FEATURES])
                 test_result = evaluation_metrics(
-                    test["target_return"], model.predict(test[FEATURES]), mean, horizon
+                    test["target_return"], test_predictions, mean, horizon
                 )
+                development = sample.loc[sample["target_date"] < test.iloc[0]["nav_date"]]
+                walk_forward = fund_walk_forward(development, algorithm, horizon)
+                production_fit = sample
+                production_model = new_regressor(algorithm)
+                production_model.fit(production_fit[FEATURES], production_fit["target_return"])
                 model_id = f"fund-{request.fund_code}-{algorithm}-h{horizon}-{uuid.uuid4()}"
                 metadata = {
                     "id": model_id,
@@ -448,11 +643,17 @@ def train_funds(request: FundTrainRequest):
                     "target_basis": "NAV_CHANGE",
                     "target_version": TARGET_VERSION,
                     "feature_version": FEATURE_VERSION,
+                    "training_version": TRAINING_VERSION,
+                    "prediction_model_role": "FUND_FORWARD_PRODUCTION",
+                    "historical_predictions_model_role": "PURGED_HELD_OUT_EVALUATION",
                     "algorithm": algorithm,
                     "model_family": MODEL_FAMILIES[algorithm],
                     "generated_at": now.isoformat(),
                     "fit_end_at": datetime.now(UTC).isoformat(),
-                    "training_cutoff": train.iloc[-1]["target_date"],
+                    "training_cutoff": production_fit.iloc[-1]["target_date"],
+                    "evaluation_training_cutoff": train.iloc[-1]["target_date"],
+                    "production_training_range": {"fit": fund_range(production_fit)},
+                    "production_training_policy": "EXPANDING_MATURED_HISTORY",
                     "data_available_through": frame.iloc[-1]["nav_date"],
                     "data_snapshot_id": snapshot_hash,
                     "input_revisions": frame[
@@ -464,7 +665,22 @@ def train_funds(request: FundTrainRequest):
                     "selection_policy": "VALIDATION_MAE_BEATS_ZERO_AND_TRAIN_MEAN_V1",
                     "candidate_selected_on_validation": candidate_selected,
                     "reason_codes": ["NO_FORWARD_EVIDENCE", "NOT_TOTAL_RETURN", "NOT_STRICT_PIT"],
-                    "metrics": {"validation": val_result, "test": test_result},
+                    "metrics": {
+                        "validation": val_result,
+                        "test": test_result,
+                        "walk_forward": walk_forward,
+                        "selection_frozen_before_test": True,
+                    },
+                    "oos_predictions": [
+                        {
+                            "signal_date": row.nav_date,
+                            "target_date": row.target_date,
+                            "point_return": str(float(value)),
+                            "actual_return": str(float(row.target_return)),
+                            "evaluation_type": "HISTORICAL_OOS",
+                        }
+                        for row, value in zip(test.itertuples(), test_predictions, strict=True)
+                    ],
                     "split": {
                         "train_count": len(train),
                         "validation_count": len(validation),
@@ -485,13 +701,26 @@ def train_funds(request: FundTrainRequest):
                 }
                 if not candidate_selected:
                     metadata["reason_codes"].append("VALIDATION_BASELINES_NOT_BEATEN")
-                result.append(save_fund_artifact(model, metadata))
+                result.append(
+                    save_fund_artifact(production_model, metadata, evaluation_model=model)
+                )
     return {"fund_code": request.fund_code, "models": result, "nature": "REAL"}
 
 
-def load_fund_model(record, fund_code):
+def load_fund_model(record, fund_code, *, evaluation=False):
     """校验受控路径和摘要，工件内外身份、算法及真实模型类型必须一致。"""
-    path = Path(record["artifact_path"]).resolve()
+    stored_path = record["artifact_path"]
+    windows_path = PureWindowsPath(stored_path)
+    if os.name != "nt" and windows_path.is_absolute():
+        # Windows迁移到WSL时只重定位原专属目录中的同ID工件，不改写不可变历史或模型内容。
+        # 父目录必须精确匹配；随后仍检查真实路径，拒绝穿越、换名和符号链接逃逸。
+        if windows_path.parent != PureWindowsPath(r"C:\ETFQuantLab\models\fund-nav") or (
+            windows_path.name != record["id"] + ".joblib"
+        ):
+            raise ValueError("MODEL_PATH_DENIED")
+        path = (artifact_root() / windows_path.name).resolve()
+    else:
+        path = Path(stored_path).resolve()
     if not path.is_relative_to(artifact_root()) or path.suffix != ".joblib":
         raise ValueError("MODEL_PATH_DENIED")
     if not path.is_file():
@@ -527,7 +756,7 @@ def load_fund_model(record, fund_code):
         )
     ):
         raise ValueError("MODEL_IDENTITY_MISMATCH")
-    if short and metadata != {
+    if (short or metadata.get("training_version") == TRAINING_VERSION) and metadata != {
         key: value for key, value in record.items() if key not in ("artifact_path", "artifact_hash")
     }:
         # 新分类工件完整核验时间、规则和验证证据，不能仅改外层登记绕过时点或方案身份。
@@ -557,6 +786,16 @@ def load_fund_model(record, fund_code):
             and isinstance(calibrator, LogisticRegression)
         ):
             raise ValueError("MODEL_CALIBRATION_IDENTITY_MISMATCH")
+    if evaluation and metadata.get("prediction_model_role") == "FUND_FORWARD_PRODUCTION":
+        # 历史成绩只能由评估模型复核，不能用已经学习后续数据的生产模型回测。
+        if algorithm == "xgboost":
+            evaluation_model = (XGBClassifier if short else XGBRegressor)(n_jobs=1, device="cpu")
+            evaluation_model.load_model(bytearray(payload["evaluation_model_json"]))
+            payload["model"] = evaluation_model
+        else:
+            payload["model"] = payload["evaluation_model"]
+        if short:
+            payload["calibrator"] = payload["evaluation_calibrator"]
     return payload
 
 

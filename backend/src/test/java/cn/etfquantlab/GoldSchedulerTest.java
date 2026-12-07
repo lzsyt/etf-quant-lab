@@ -31,15 +31,24 @@ class GoldSchedulerTest {
 
     /** 夜间逐日增量、按月训练、按周预测和解释使用各自持久业务键。 */
     @Test
-    void stableCycleKeysSupportStartupCatchUp() {
+    void stableNightlyCycleKeysPreserveMonthlyAndWeeklyCadence() {
         when(gold.enabled()).thenReturn(true);
         when(gold.readyForResearch()).thenReturn(true);
         when(gold.currentMonthModelsReady(any())).thenReturn(true);
         scheduler(true).schedule(Instant.parse("2026-10-27T15:00:00Z"));
-        verify(tasks).enqueue(eq("GOLD_SYNC"), any(), eq("gold-daily-v1:2026-10-27"));
-        verify(tasks).enqueue(eq("GOLD_TRAIN"), any(), eq("gold-monthly-dual-ml-v2:2026-10-01"));
-        verify(tasks).enqueue(eq("GOLD_PREDICT"), any(), eq("gold-weekly-v1:2026-10-26"));
-        verify(tasks).enqueue(eq("GOLD_EXPLAIN"), any(), eq("gold-explanation-v1:2026-10-26"));
+        var day = java.time.LocalDate.of(2026, 10, 27);
+        verify(tasks).enqueueNightlyNews(day);
+        verify(tasks)
+                .enqueueNightly(eq("GOLD_SYNC"), any(), eq("gold-daily-v1:2026-10-27"), eq(day));
+        verify(tasks)
+                .enqueueNightly(
+                        eq("GOLD_TRAIN"), any(), eq("gold-monthly-dual-ml-v2:2026-10-01"), eq(day));
+        verify(tasks)
+                .enqueueNightly(
+                        eq("GOLD_PREDICT"), any(), eq("gold-weekly-v1:2026-10-26"), eq(day));
+        verify(tasks)
+                .enqueueNightly(
+                        eq("GOLD_EXPLAIN"), any(), eq("gold-explanation-v1:2026-10-26"), eq(day));
     }
 
     /** 本月训练尚未完成时不消耗周预测键，后续模型登记完成可用同一周期补入。 */
@@ -50,10 +59,11 @@ class GoldSchedulerTest {
         when(gold.currentMonthModelsReady(any())).thenReturn(false);
         scheduler(true).schedule(Instant.parse("2026-10-27T15:00:00Z"));
         org.mockito.Mockito.verify(tasks, org.mockito.Mockito.never())
-                .enqueue(eq("GOLD_PREDICT"), any(), any());
+                .enqueueNightly(eq("GOLD_PREDICT"), any(), any(), any());
         when(gold.currentMonthModelsReady(any())).thenReturn(true);
         scheduler(true).schedule(Instant.parse("2026-10-27T15:01:00Z"));
-        verify(tasks).enqueue(eq("GOLD_PREDICT"), any(), eq("gold-weekly-v1:2026-10-26"));
+        verify(tasks)
+                .enqueueNightly(eq("GOLD_PREDICT"), any(), eq("gold-weekly-v1:2026-10-26"), any());
     }
 
     /** 关闭黄金开关或总调度不会偷偷恢复任何任务。 */
@@ -68,6 +78,6 @@ class GoldSchedulerTest {
 
     /** 默认研究时刻在采集之后；未来交易日不是用周末推定为正式日历。 */
     private GoldScheduler scheduler(boolean enabled) {
-        return new GoldScheduler(tasks, store, gold, enabled, "21:00", "22:30", "MONDAY");
+        return new GoldScheduler(tasks, store, gold, enabled, "MONDAY");
     }
 }

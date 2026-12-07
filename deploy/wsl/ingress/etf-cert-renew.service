@@ -1,0 +1,9 @@
+[Unit]
+Description=Renew ETF domain certificate only
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/etf-cert-renew
+UMask=0077

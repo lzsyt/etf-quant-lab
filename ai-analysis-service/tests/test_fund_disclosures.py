@@ -13,10 +13,10 @@ TITLE = fund_disclosures.FUND_NAME + "2026年第3季度报告"
 
 def collect(
     monkeypatch,
-    date="2026-10-27",
+    date="2026-10-28",
     attachment="/file/report.pdf",
     robots=None,
-    listed_date="2026-10-27",
+    listed_date="2026-10-28",
     now=NOW,
 ):
     """仅运行华夏来源，返回请求路径以核对未越界抓取。"""
@@ -61,7 +61,7 @@ def test_disclosure_preserves_actual_publication_and_pdf_scope(monkeypatch):
     result, calls = collect(monkeypatch)
     assert len(result["items"]) == 1 and len(calls) == 4
     item = result["items"][0]
-    assert item["published_at"] == "2026-10-27T23:59:59+08:00"
+    assert item["published_at"] == "2026-10-28T23:59:59+08:00"
     assert item["source_url"] == "https://www.chinaamc.com/file/report.pdf"
     assert item["metadata"]["fund_code"] == "008701"
     assert item["metadata"]["content_type"] == "EXCERPT"
@@ -91,7 +91,14 @@ def test_future_dated_disclosure_is_not_fetched_as_available(monkeypatch):
     assert result["sources"][0]["excluded"][0]["reason"] == "NOT_YET_AVAILABLE"
 
 
-@pytest.mark.parametrize("date", ["2026-10-27", "2026-10-29"])
+def test_old_disclosure_is_excluded_before_fetching_pdf(monkeypatch):
+    """超过24小时的历史报告不再下载，不把旧报告当成当晚新增材料。"""
+    result, calls = collect(monkeypatch, date="2026-10-27", listed_date="2026-10-27")
+    assert not result["items"] and len(calls) == 2
+    assert result["sources"][0]["excluded"][0]["reason"] == "STALE_NEWS"
+
+
+@pytest.mark.parametrize("date", ["2026-10-28", "2026-10-29"])
 def test_repeated_observation_keeps_content_identity_and_original_snapshot(
     monkeypatch, date
 ):
@@ -104,11 +111,11 @@ def test_repeated_observation_keeps_content_identity_and_original_snapshot(
     later = repeated["items"][0]
     assert first["id"] == later["id"]
     assert first["content_sha256"] == later["content_sha256"]
-    if date == "2026-10-27":
+    if date == "2026-10-28":
         assert (
             first["published_at"]
             == later["published_at"]
-            == ("2026-10-27T23:59:59+08:00")
+            == ("2026-10-28T23:59:59+08:00")
         )
         assert first["metadata"]["publication_precision"] == (
             "DATE_CONSERVATIVE_END_OF_DAY"
@@ -121,7 +128,7 @@ def test_repeated_observation_keeps_content_identity_and_original_snapshot(
 
 def test_disclosure_rejects_conflicting_date_without_fetching_pdf(monkeypatch):
     """列表和详情日期冲突时，不能用列表日期强行标记正文可得。"""
-    result, calls = collect(monkeypatch, date="2026-10-28")
+    result, calls = collect(monkeypatch, date="2026-10-27")
     assert not result["items"] and len(calls) == 3
     assert result["sources"][0]["error_code"] == "PUBLICATION_DATE_CONFLICT"
 

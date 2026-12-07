@@ -1,6 +1,6 @@
 """官方来源采集的协议与故障测试；所有HTTP使用隔离传输，不访问公网。"""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -23,7 +23,7 @@ def run_source(monkeypatch, name, handler):
 
 
 def article_html(
-    date="2026/10/24 09:30",
+    date="2026/10/24 13:30",
     body="国内生产总值公布，工业生产同比增长。",
     selector="TRS_UEDITOR",
 ):
@@ -49,7 +49,7 @@ def test_nbs_collects_precise_date_content_and_deduplicates_mobile_links(monkeyp
     result = run_source(monkeypatch, "NBS", handler)
     assert len(result["items"]) == 1 and len(calls) == 3
     item = result["items"][0]
-    assert item["published_at"] == "2026-10-24T09:30:00+08:00"
+    assert item["published_at"] == "2026-10-24T13:30:00+08:00"
     assert item["metadata"]["content_type"] == "FULL_TEXT"
     assert item["metadata"]["publication_precision"] == "SOURCE_TIMESTAMP"
     assert result["sources"][0]["status"] == "OK"
@@ -113,6 +113,60 @@ def test_csrc_official_api_retains_recent_rows_without_article_calls(monkeypatch
         item["metadata"]["publication_time_basis"] == "OFFICIAL_LIST_API_PUBLISHED_TIME"
         for item in result["items"]
     )
+
+
+def test_csrc_uses_24_hour_window_and_excludes_future_rows(monkeypatch):
+    """真实列表解析接受24小时边界，拒绝边界前一秒和未来消息。"""
+    ages = [3600, 86400, 86401, 3 * 86400, -1]
+
+    def handler(request):
+        if request.url.path == "/robots.txt":
+            return httpx.Response(404)
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "total": len(ages),
+                    "results": [
+                        {
+                            "title": f"政策{age}",
+                            "url": f"https://www.csrc.gov.cn/csrc/c100028/c{index}/content.shtml",
+                            "publishedTimeStr": (NOW - timedelta(seconds=age))
+                            .astimezone(sources.source_date("2026-10-25")[0].tzinfo)
+                            .strftime("%Y-%m-%d %H:%M:%S"),
+                            "contentHtml": "<p>证券市场公开政策。</p>",
+                        }
+                        for index, age in enumerate(ages)
+                    ],
+                }
+            },
+        )
+
+    result = run_source(monkeypatch, "CSRC", handler)
+    assert {item["title"] for item in result["items"]} == {"政策3600", "政策86400"}
+    assert [row["reason"] for row in result["sources"][0]["excluded"]].count(
+        "STALE_NEWS"
+    ) == 2
+    assert "NOT_YET_AVAILABLE" in {
+        row["reason"] for row in result["sources"][0]["excluded"]
+    }
+
+
+def test_html_detail_timestamp_outside_24_hours_is_excluded(monkeypatch):
+    """列表只有日期时仍核对详情精确时间，不能将昨日早间旧文纳入本晚分析。"""
+
+    def handler(request):
+        if request.url.path == "/robots.txt":
+            return httpx.Response(404)
+        if request.url.path == "/sj/zxfb/":
+            return httpx.Response(
+                200, text='<li><a href="./a.html">政策</a>2026-10-24</li>'
+            )
+        return httpx.Response(200, text=article_html("2026/10/24 11:59:59"))
+
+    result = run_source(monkeypatch, "NBS", handler)
+    assert not result["items"]
+    assert result["sources"][0]["excluded"][0]["reason"] == "STALE_NEWS"
 
 
 @pytest.mark.parametrize(
@@ -379,7 +433,7 @@ def test_revision_beyond_retained_excerpt_is_detected():
         "GDP数据",
         "甲" * 6100,
         "https://www.stats.gov.cn/sj/zxfb/a.html",
-        "2026/10/24 09:30",
+        "2026/10/24 13:30",
         NOW,
         "ARTICLE_PUBDATE_META",
     )

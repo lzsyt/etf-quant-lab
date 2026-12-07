@@ -82,6 +82,13 @@ def test_default_matrix_trains_loads_and_predicts_four_independent_models(traine
             float(payload["model"].predict(latest)[0])
         )
         assert forecast["points"][0]["probability_up"] is None
+        assert record["prediction_model_role"] == "FUND_FORWARD_PRODUCTION"
+        assert record["training_cutoff"] == record["data_available_through"]
+        assert record["training_cutoff"] > record["evaluation_training_cutoff"]
+        for fold in record["metrics"]["walk_forward"]:
+            if fold["status"] == "SUCCEEDED":
+                assert fold["production_fit"]["last_label_date"] < fold["test"]["start"]
+                assert fold["test"]["last_label_date"] < record["split"]["test_start"]
         split = record["split"]
         assert split["train_last_label_end"] < split["validation_start"]
         assert split["validation_last_label_end"] < split["test_start"]
@@ -229,6 +236,74 @@ def test_consistently_relabelled_wrong_model_is_rejected(trained_matrix, algorit
 
 
 @pytest.mark.parametrize("algorithm", ["lightgbm", "xgboost"])
+def test_windows_artifact_relocation_preserves_bytes_record_and_predictions(
+    trained_matrix, algorithm
+):
+    """仅迁移加载位置，两算法同输入预测不变，原登记和工件字节完全保留。"""
+    data, records = trained_matrix
+    original = next(row for row in records if row["algorithm"] == algorithm)
+    path = Path(original["artifact_path"])
+    before = path.read_bytes()
+    migrated = copy.deepcopy(original)
+    migrated["artifact_path"] = rf"C:\ETFQuantLab\models\fund-nav\{original['id']}.joblib"
+    record_before = copy.deepcopy(migrated)
+    inputs = fund_frame(data, "460300").iloc[-1:][FEATURES]
+
+    expected = load_fund_model(original, "460300")["model"].predict(inputs)
+    actual = load_fund_model(migrated, "460300")["model"].predict(inputs)
+
+    np.testing.assert_array_equal(actual, expected)
+    assert migrated == record_before
+    assert path.read_bytes() == before
+    assert hashlib.sha256(before).hexdigest() == migrated["artifact_hash"]
+
+
+@pytest.mark.parametrize(
+    "legacy_path",
+    [
+        r"D:\ETFQuantLab\models\fund-nav\{id}.joblib",
+        r"C:\other\models\fund-nav\{id}.joblib",
+        r"C:\ETFQuantLab\models\fund-nav\..\fund-nav\{id}.joblib",
+        r"C:\ETFQuantLab\models\fund-nav\other-id.joblib",
+        r"\\server\share\{id}.joblib",
+    ],
+)
+def test_windows_artifact_relocation_rejects_other_roots_and_names(trained_matrix, legacy_path):
+    """不得从任意Windows根、路径穿越或与登记ID不同的名称重定位模型。"""
+    _, records = trained_matrix
+    record = copy.deepcopy(records[0])
+    record["artifact_path"] = legacy_path.format(id=record["id"])
+    with pytest.raises(ValueError, match="MODEL_PATH_DENIED"):
+        load_fund_model(record, "460300")
+
+
+def test_windows_artifact_relocation_keeps_hash_check(trained_matrix):
+    """迁移别名仍先核验原摘要，不能因为位置转换而接受不同模型字节。"""
+    _, records = trained_matrix
+    record = copy.deepcopy(records[0])
+    record["artifact_path"] = rf"C:\ETFQuantLab\models\fund-nav\{record['id']}.joblib"
+    record["artifact_hash"] = "0" * 64
+    with pytest.raises(ValueError, match="MODEL_ARTIFACT_HASH_MISMATCH"):
+        load_fund_model(record, "460300")
+
+
+def test_windows_artifact_relocation_rejects_symlink_escape(tmp_path, monkeypatch):
+    """目标模型目录内的链接也不能指向目录外文件。"""
+    monkeypatch.setenv("ETF_MODEL_DIR", str(tmp_path / "models"))
+    directory = tmp_path / "models" / "fund-nav"
+    directory.mkdir(parents=True)
+    outside = tmp_path / "outside.joblib"
+    outside.write_bytes(b"not-an-authorized-artifact")
+    (directory / "example.joblib").symlink_to(outside)
+    record = {
+        "id": "example",
+        "artifact_path": r"C:\ETFQuantLab\models\fund-nav\example.joblib",
+    }
+    with pytest.raises(ValueError, match="MODEL_PATH_DENIED"):
+        load_fund_model(record, "460300")
+
+
+@pytest.mark.parametrize("algorithm", ["lightgbm", "xgboost"])
 def test_final_holdout_change_cannot_influence_fitting_or_candidate_selection(
     trained_matrix, algorithm
 ):
@@ -252,8 +327,12 @@ def test_final_holdout_change_cannot_influence_fitting_or_candidate_selection(
     )
     assert trained["metrics"]["test"] != baseline["metrics"]["test"]
     fixed_inputs = fund_frame(data, "460300").iloc[-50:][FEATURES]
-    first_model = load_fund_model(baseline, "460300")["model"]
-    changed_model = load_fund_model(trained, "460300")["model"]
+    first_model = load_fund_model(baseline, "460300", evaluation=True)["model"]
+    changed_model = load_fund_model(trained, "460300", evaluation=True)["model"]
     np.testing.assert_array_equal(
         first_model.predict(fixed_inputs), changed_model.predict(fixed_inputs)
+    )
+    assert not np.array_equal(
+        load_fund_model(baseline, "460300")["model"].predict(fixed_inputs),
+        load_fund_model(trained, "460300")["model"].predict(fixed_inputs),
     )

@@ -1,0 +1,17 @@
+[Unit]
+Description=ETF WSL quant and analysis engine
+Requires=etf-wsl-postgresql.service
+After=network-online.target etf-wsl-postgresql.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/projects/etf-quant-lab/deploy/wsl/run_service.py engine
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=150
+TimeoutStopSec=120
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

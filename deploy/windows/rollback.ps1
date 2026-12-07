@@ -25,6 +25,13 @@ if ((Test-Path "$Root\releases\$current\database\migrations\V7__v11_integrity.sq
     Write-Utf8Json "$Root\app\recovery-no-schedule.json" @{reason='V11_SCHEMA_WITH_LEGACY_APPLICATION';created_at=(Get-Date).ToUniversalTime().ToString('o')}
 }
 & "$PSScriptRoot\stop.ps1" -Root $Root
+try {
+    Assert-ForecastSnapshotRollback $Root $ReleaseId
+} catch {
+    # 拒绝不兼容回退时重新启动当前版本，不能因检查失败把健康应用留在停止状态。
+    & "$PSScriptRoot\start.ps1" -Root $Root
+    throw
+}
 # 新版服务已停止，原状态持久化并暂停成功后才允许旧版开始消费队列。
 if ((Test-Path "$Root\releases\$current\database\migrations\V17__unified_forecast_runs.sql") -and
     -not (Test-Path "$Root\releases\$ReleaseId\database\migrations\V17__unified_forecast_runs.sql")) {

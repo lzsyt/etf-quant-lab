@@ -126,6 +126,28 @@ class NewsIntelligenceTest {
                         unverified.path("id").asText());
     }
 
+    /** 旧库存仍保留，但分析候选只能读取截止前24小时且已抓到的材料。 */
+    @Test
+    void analysisUsesOnlyLast24HoursWithoutDeletingHistory() {
+        Instant cutoff = Instant.parse("2035-02-03T15:00:00Z");
+        String source = "NIGHTLY_" + UUID.randomUUID();
+        ObjectNode recent = item(source, cutoff.minusSeconds(60));
+        ObjectNode boundary = item(source, cutoff.minusSeconds(86400));
+        ObjectNode old = item(source, cutoff.minusSeconds(86401));
+        collect(List.of(recent, boundary, old));
+        for (List<JsonNode> eligible : List.of(news.candidates(cutoff), news.eligible(cutoff))) {
+            assertThat(eligible.stream().map(node -> node.path("id").asText()).toList())
+                    .contains(recent.path("id").asText(), boundary.path("id").asText())
+                    .doesNotContain(old.path("id").asText());
+        }
+        assertThat(
+                        store.db.queryForObject(
+                                "select count(*) from news_item where id=?",
+                                Integer.class,
+                                old.path("id").asText()))
+                .isEqualTo(1);
+    }
+
     /** 同请求并发复用；新提示词受当日门禁时返回当前缺失，不能冒充旧分析。 */
     @Test
     void changedVersionGetsCurrentMissingInsteadOfOldResult() throws Exception {

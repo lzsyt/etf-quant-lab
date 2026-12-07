@@ -20,12 +20,13 @@ from xgboost import XGBRegressor
 from etf_quant.features import FEATURES
 from etf_quant.forward_models import _available_bars, _range, market_time, purge_before_time
 from etf_quant.fund_models import evaluation_metrics, new_regressor
+from etf_quant.model_validation import rolling_splits
 from etf_quant.models import MODEL_LOCK, prepare
 from etf_quant.schemas import Bar
 
 LABEL_VERSION = "CLOSE_TO_CLOSE_H20_H60_V1"
 PROTOCOL_VERSION = "CLOSE_RETURN_RESEARCH_V1"
-TRAINING_VERSION = "close-return-purged-v1"
+TRAINING_VERSION = "close-return-production-refit-v2"
 TARGET_SEMANTICS = "SIGNAL_CLOSE_TO_FUTURE_CLOSE_PRICE_RETURN"
 MODEL_ROLE = "CLOSE_RETURN_RESEARCH"
 
@@ -168,7 +169,7 @@ def close_artifact_root():
     return Path(os.environ.get("ETF_MODEL_DIR", ".runtime/models")).resolve() / "close-return"
 
 
-def load_close_model(model_id):
+def load_close_model(model_id, *, evaluation=False):
     """同时核对受控路径、摘要、内外身份与真实回归器类型。"""
     if Path(model_id).name != model_id:
         raise ValueError("MODEL_PATH_DENIED")
@@ -226,11 +227,64 @@ def load_close_model(model_id):
             raise ValueError("MODEL_ALGORITHM_MISMATCH")
     else:
         raise ValueError("MODEL_ALGORITHM_MISMATCH")
+    if (
+        evaluation
+        and metadata.get("historical_predictions_model_role") == "PURGED_HELD_OUT_EVALUATION"
+    ):
+        if metadata["algorithm"] == "xgboost":
+            model = XGBRegressor(n_jobs=1, device="cpu")
+            model.load_model(bytearray(payload["evaluation_model_json"]))
+        else:
+            model = payload["evaluation_model"]
     return metadata, model
 
 
+def close_walk_forward(sample, algorithm, horizon):
+    """每折仅用已成熟过去重训，与同窗口零收益、历史均值比较。"""
+    folds = []
+    for history, test in rolling_splits(sample, "feature_at", "label_end_at"):
+        evidence = {"history": _range(history), "test": _range(test)}
+        if len(history) < 100:
+            folds.append({**evidence, "status": "SKIPPED", "reason": "INSUFFICIENT_PURGED_HISTORY"})
+            continue
+        production_fit = history
+        model = new_regressor(algorithm)
+        model.fit(production_fit[FEATURES], production_fit["actual_return"])
+        report = evaluation_metrics(
+            test["actual_return"],
+            model.predict(test[FEATURES]),
+            float(production_fit["actual_return"].mean()),
+            horizon,
+        )
+        # 同一后续窗口对照旧的静态评估拟合方式，避免拿不同阶段的成绩比较重训收益。
+        boundary = int(len(history) * 0.6)
+        reference_fit = purge_before_time(
+            history.iloc[:boundary], history.feature_at.iloc[boundary]
+        )
+        reference = None
+        if len(reference_fit) >= 40:
+            reference_model = new_regressor(algorithm)
+            reference_model.fit(reference_fit[FEATURES], reference_fit["actual_return"])
+            reference = evaluation_metrics(
+                test["actual_return"],
+                reference_model.predict(test[FEATURES]),
+                float(reference_fit["actual_return"].mean()),
+                horizon,
+            )
+        folds.append(
+            {
+                **evidence,
+                "status": "SUCCEEDED",
+                "production_fit": _range(production_fit),
+                "metrics": report,
+                "static_reference": reference,
+            }
+        )
+    return folds
+
+
 def train_close_model(request: CloseTrainRequest):
-    """固定回归器只拟合训练段，验证判定基线优势，最终测试独立留存。"""
+    """独立保存历史评估模型和使用最新成熟标签的生产模型，不回写历史成绩。"""
     with MODEL_LOCK, threadpool_limits(limits=1):
         frame, sample, evidence = labeled_close_frame(request)
         train, validation, test = close_split(sample)
@@ -246,6 +300,7 @@ def train_close_model(request: CloseTrainRequest):
                 "fund_models.py",
                 "forward_models.py",
                 "models.py",
+                "model_validation.py",
             )
         }
         identity = hashlib.sha256(
@@ -279,6 +334,13 @@ def train_close_model(request: CloseTrainRequest):
         final_metrics = evaluation_metrics(
             test["actual_return"], test_predictions, mean, request.horizon
         )
+        development = purge_before_time(
+            sample.loc[sample.index < test.index[0]], test.feature_at.iloc[0]
+        )
+        walk_forward = close_walk_forward(development, request.algorithm, request.horizon)
+        production_fit = sample
+        production_model = new_regressor(request.algorithm)
+        production_model.fit(production_fit[FEATURES], production_fit["actual_return"])
         now = datetime.now(UTC).isoformat()
         limits = [
             "HISTORICAL_DATA_REVISIONS_AND_POINT_IN_TIME_AVAILABILITY_UNVERIFIED",
@@ -296,6 +358,7 @@ def train_close_model(request: CloseTrainRequest):
             },
             "evaluation_split": [0.6, 0.2, 0.2],
             "selection_policy": "VALIDATION_MAE_BEATS_ZERO_AND_TRAIN_MEAN_V1",
+            "production_training_policy": "EXPANDING_MATURED_HISTORY",
             "training_version": TRAINING_VERSION,
         }
         metadata = {
@@ -311,11 +374,15 @@ def train_close_model(request: CloseTrainRequest):
             "training_version": TRAINING_VERSION,
             "prediction_model_role": MODEL_ROLE,
             "model_role": MODEL_ROLE,
+            "historical_predictions_model_role": "PURGED_HELD_OUT_EVALUATION",
             "data_cutoff": str(frame.index[-1].date()),
             "training_cutoff_at": request.training_cutoff_at.isoformat(),
             "label_end_cutoff_at": sample.label_end_at.max().isoformat(),
             "label_available_cutoff_at": sample.label_available_at.max().isoformat(),
-            "fit_data_cutoff": str(train.target_date.max().date()),
+            "fit_data_cutoff": str(production_fit.target_date.max().date()),
+            "evaluation_fit_data_cutoff": str(train.target_date.max().date()),
+            "production_training_range": {"fit": _range(production_fit)},
+            "production_training_policy": "EXPANDING_MATURED_HISTORY",
             "training_range": {
                 "train": _range(train),
                 "validation": _range(validation),
@@ -332,6 +399,7 @@ def train_close_model(request: CloseTrainRequest):
                 "validation": validation_metrics,
                 "test": final_metrics,
                 "selection_frozen_before_test": True,
+                "walk_forward": walk_forward,
             },
             "oos_predictions": [
                 {
@@ -360,9 +428,15 @@ def train_close_model(request: CloseTrainRequest):
         }
         artifact = {"metadata": metadata}
         if request.algorithm == "xgboost":
-            artifact["model_json"] = bytes(model.get_booster().save_raw(raw_format="json"))
+            artifact["model_json"] = bytes(
+                production_model.get_booster().save_raw(raw_format="json")
+            )
+            artifact["evaluation_model_json"] = bytes(
+                model.get_booster().save_raw(raw_format="json")
+            )
         else:
-            artifact["model"] = model
+            artifact["model"] = production_model
+            artifact["evaluation_model"] = model
         artifact_path = directory / f"{model_id}.joblib"
         with artifact_path.open("xb") as handle:
             joblib.dump(artifact, handle)

@@ -65,6 +65,7 @@ try {
     $failure = $_.Exception.GetType().Name
     & "$PSScriptRoot\stop.ps1" -Root $Root
     if ($previous) {
+        Assert-ForecastSnapshotRollback $Root $previous.id
         # 旧worker不识别V17统一预测任务；先留存原状态并暂停，再启动回退应用。
         if ((Test-Path "$folder\database\migrations\V17__unified_forecast_runs.sql") -and
             -not (Test-Path "$Root\releases\$($previous.id)\database\migrations\V17__unified_forecast_runs.sql")) {

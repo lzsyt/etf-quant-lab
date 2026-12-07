@@ -473,7 +473,9 @@ test("ETF开盘和旧收盘目标分别读取，实验分数不冒充概率", as
   await page.goto(
     "/#/forecast?asset=510300&target=ETF_FORWARD_OPEN&horizon=1&mode=REAL",
   );
-  await expect(page.getByText("上涨概率 65.00%", { exact: true })).toBeVisible();
+  await expect(
+    page.getByText("上涨概率 65.00%", { exact: true }),
+  ).toBeVisible();
   await expect(page.getByText("实验分数 0.270", { exact: true })).toBeVisible();
   await expect(page.getByText("上涨概率 27.00%")).toHaveCount(0);
   await expect(
@@ -489,6 +491,49 @@ test("ETF开盘和旧收盘目标分别读取，实验分数不冒充概率", as
   await expect(
     page.getByRole("region", { name: "统一预测上下文" }),
   ).toContainText("DEMO · 演示数据");
+});
+
+test("预测和评价未返回时先显示实际走势与最新资讯", async ({ page }) => {
+  const { writes } = await fixture(page);
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route(
+    /\/api\/forecast\/(records|evaluations)\?/,
+    async (route) => {
+      await pending;
+      await route.fallback();
+    },
+  );
+  try {
+    await page.goto("/#/forecast");
+    const trend = page
+      .locator("section.panel")
+      .filter({
+        has: page.getByRole("heading", { name: "实际走势", exact: true }),
+      });
+    await expect(
+      trend.getByRole("img", { name: "研究数据图表" }),
+    ).toBeVisible();
+    await expect(trend.locator(".el-skeleton")).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "刷新已保存数据" }),
+    ).toHaveClass(/is-loading/);
+    await page
+      .getByRole("button", { name: "分析依据与最新资讯", exact: true })
+      .click();
+    await page.getByRole("button", { name: "最新资讯", exact: true }).click();
+    await expect(
+      page.getByRole("region", { name: "最新资讯资料" }),
+    ).toContainText("最新资料-460300-20");
+  } finally {
+    release();
+  }
+  await expect(
+    page.getByRole("button", { name: "刷新已保存数据" }),
+  ).not.toHaveClass(/is-loading/);
+  expect(writes).toEqual([]);
 });
 
 test("预测接口失败有明确错误，不展示假零收益或切换演示", async ({ page }) => {

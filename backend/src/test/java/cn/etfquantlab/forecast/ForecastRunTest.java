@@ -30,6 +30,8 @@ import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -673,6 +675,102 @@ class ForecastRunTest {
                         "REAL",
                         "idempotency_key",
                         UUID.randomUUID().toString()));
+    }
+
+    /** 大输入只落库一次，结果引用可还原原值，查询和重放均不改变冻结事实或新增副本。 */
+    @Test
+    void largeInputsAreSharedAndEvidenceRemainsReadable() {
+        String marker = UUID.randomUUID().toString();
+        doAnswer(
+                        call -> {
+                            ObjectNode frozen = snapshot(call.getArgument(3));
+                            var history =
+                                    ((ObjectNode)
+                                                    frozen.at(
+                                                            "/quant_requests/FUND_LIGHTGBM/payload"))
+                                            .putArray("history");
+                            for (int index = 0; index < 1000; index++)
+                                history.add(marker + ":" + UUID.randomUUID());
+                            return frozen;
+                        })
+                .when(inputs)
+                .freeze(anyString(), anyString(), anyInt(), any());
+        UUID runId = runs.create(request());
+        runs.execute(runId);
+        assertThat(
+                        store.db.queryForObject(
+                                "select count(distinct shared_snapshot_id) from forecast_run_item where run_id=?",
+                                Integer.class,
+                                runId))
+                .isEqualTo(1);
+        assertThat(
+                        store.db.queryForObject(
+                                "select bool_and(input_snapshot='{}'::jsonb) from forecast_run_item where run_id=?",
+                                Boolean.class,
+                                runId))
+                .isTrue();
+        List<JsonNode> results =
+                store.db.query(
+                        "select details::text from forecast_result where run_id=?",
+                        (rs, n) -> store.decode(rs.getString(1)),
+                        runId);
+        assertThat(results).hasSize(3);
+        for (JsonNode saved : results) {
+            assertThat(saved.path("evidence").has("input")).isFalse();
+            assertThat(saved.path("evidence").path("input_ref").hasNonNull("snapshot_id")).isTrue();
+            UUID resultId = UUID.fromString(saved.path("id").asText());
+            JsonNode detail =
+                    forecasts.detail("unified", resultId, "460300", "FUND_NAV_CHANGE", 20, "REAL");
+            if ("FUND_LIGHTGBM".equals(saved.path("scheme").asText())) {
+                assertThat(detail.at("/evidence/input/payload/history")).hasSize(1000);
+                assertThat(detail.at("/evidence/input/payload/history/0").asText())
+                        .startsWith(marker);
+            }
+            JsonNode unchanged =
+                    store.db.queryForObject(
+                            "select details::text from forecast_result where id=?",
+                            (rs, n) -> store.decode(rs.getString(1)),
+                            resultId);
+            assertThat(unchanged).isEqualTo(saved);
+        }
+        runs.execute(runId);
+        assertThat(countResults(runId)).isEqualTo(3);
+        verify(inputs, times(1)).freeze(anyString(), anyString(), anyInt(), any());
+    }
+
+    /** 升级前排队的内联输入仍可执行并查看，不强制迁移或改写历史快照。 */
+    @Test
+    void legacyInlinePendingInputStillExecutes() {
+        UUID runId = runs.create(request());
+        UUID itemId = UUID.randomUUID();
+        ObjectNode frozen = snapshot(Instant.now().minusSeconds(60));
+        store.db.update(
+                "insert into forecast_run_item(id,run_id,asset,target,horizon,scheme,status,input_snapshot) "
+                        + "values(?,?,'460300','FUND_NAV_CHANGE',20,'FUND_LIGHTGBM','QUEUED',?::jsonb)",
+                itemId,
+                runId,
+                store.encode(frozen));
+        JsonNode executed = runs.execute(runId);
+        assertThat(executed.path("items").path(0).path("status").asText()).isEqualTo("SUCCEEDED");
+        UUID resultId = UUID.fromString(executed.path("items").path(0).path("result_id").asText());
+        JsonNode detail =
+                forecasts.detail("unified", resultId, "460300", "FUND_NAV_CHANGE", 20, "REAL");
+        assertThat(detail.path("evidence").path("input"))
+                .isEqualTo(frozen.path("quant_requests").path("FUND_LIGHTGBM"));
+    }
+
+    /** 共享输入本身受数据库不可变约束保护，结果引用不会因后续覆写或删除失去原始依据。 */
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "update forecast_input_snapshot set snapshot='{}' where id=?",
+                "delete from forecast_input_snapshot where id=?"
+            })
+    void sharedSnapshotCannotBeChangedOrDeleted(String sql) {
+        UUID id = new ForecastSnapshots(store).save(snapshot(Instant.now()));
+        assertThatThrownBy(() -> store.db.update(sql, id))
+                .isInstanceOf(org.springframework.dao.DataAccessException.class)
+                .hasMessageContaining("Frozen predictions cannot be changed");
     }
 
     /** 冻结夹具明确区分量化输入与新闻请求，不能误用为生产市场数据。 */

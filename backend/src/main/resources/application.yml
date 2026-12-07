@@ -48,11 +48,8 @@ etf:
   fund-llm-enabled: ${ETF_FUND_LLM_ENABLED:false}
   fund-enabled: ${ETF_FUND_ENABLED:true}
   fund-scheduling-enabled: ${ETF_FUND_SCHEDULING_ENABLED:false}
-  fund-news-poll-minutes: ${ETF_FUND_NEWS_POLL_MINUTES:15}
   gold-enabled: ${ETF_GOLD_ENABLED:true}
   gold-llm-enabled: ${ETF_GOLD_LLM_ENABLED:false}
-  gold-sync-time: ${ETF_GOLD_SYNC_TIME:21:00}
-  gold-research-time: ${ETF_GOLD_RESEARCH_TIME:22:30}
   gold-research-day: ${ETF_GOLD_RESEARCH_DAY:MONDAY}
   forward-enabled: ${ETF_FORWARD_ENABLED:false}
   forward-llm-enabled: ${ETF_FORWARD_LLM_ENABLED:false}

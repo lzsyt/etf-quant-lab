@@ -172,20 +172,20 @@ public class ForwardView {
         }
     }
 
-    /** 只展示下一已确认开市日17:30，日历覆盖缺失时返回空值。 */
+    /** 只展示下一已确认开市日23:00，日历覆盖缺失时返回空值。 */
     public String nextSchedule() {
         Instant now = Instant.now();
         List<LocalDate> days =
                 store.db.query(
                         "select trade_date from trading_calendar where is_open"
-                                + " and (trade_date+time '17:30') at time zone "
+                                + " and (trade_date+time '23:00') at time zone "
                                 + "'Asia/Shanghai'>? order by trade_date limit 1",
                         (rs, row) -> rs.getDate(1).toLocalDate(),
                         java.sql.Timestamp.from(now));
         return days.isEmpty()
                 ? null
                 : days.get(0)
-                        .atTime(17, 30)
+                        .atTime(23, 0)
                         .atZone(ZoneId.of("Asia/Shanghai"))
                         .toInstant()
                         .toString();

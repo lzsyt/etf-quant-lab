@@ -83,14 +83,16 @@ class V11SchedulingTest {
     @Test
     void schedulerDoesNotEnqueueOnWeekend() {
         when(market.tradingDayStatus(LocalDate.of(2026, 10, 24))).thenReturn(false);
-        scheduler().schedule(Instant.parse("2026-10-24T10:00:00Z"));
-        verifyNoInteractions(tasks, predictions);
+        scheduler().schedule(Instant.parse("2026-10-24T15:00:00Z"));
+        verify(tasks).enqueueNightlyNews(LocalDate.of(2026, 10, 24));
+        verify(tasks, never()).enqueueNightly(any(), any(), any(), any());
+        verifyNoInteractions(predictions);
     }
 
     /** 正式收盘调度时间之前不排队，不能提前使用尚未完整数据训练。 */
     @Test
-    void schedulerWaitsUntil1730Beijing() {
-        scheduler().schedule(Instant.parse("2026-10-23T09:29:59Z"));
+    void schedulerWaitsUntil2300Beijing() {
+        scheduler().schedule(Instant.parse("2026-10-23T14:59:59Z"));
         verifyNoInteractions(tasks, market, predictions);
     }
 
@@ -101,17 +103,17 @@ class V11SchedulingTest {
         when(market.tradingDayStatus(day)).thenReturn(true);
         when(predictions.latestExpected(any())).thenReturn(day);
         when(predictions.symbols()).thenReturn(List.of());
-        scheduler().schedule(Instant.parse("2026-10-08T09:30:00Z"));
-        verify(tasks).enqueue(eq("EOD"), any(), eq("daily:2026-10-08"));
+        scheduler().schedule(Instant.parse("2026-10-08T15:00:00Z"));
+        verify(tasks).enqueueNightly(eq("EOD"), any(), eq("daily:2026-10-08"), eq(day));
     }
 
     /** 日历刷新仍不能确认当天时不排任何训练或日终任务。 */
     @Test
     void schedulerUnknownCalendarNeverEnqueuesPaidWork() {
         when(market.tradingDayStatus(any())).thenReturn(null);
-        scheduler().schedule(Instant.parse("2030-01-02T10:00:00Z"));
+        scheduler().schedule(Instant.parse("2030-01-02T15:00:00Z"));
         verify(market).syncCalendar();
-        verify(tasks, never()).enqueue(any(), any(), any());
+        verify(tasks, never()).enqueueNightly(any(), any(), any(), any());
     }
 
     /** 共用固定休市断言，不读取本机实时时钟来猜测交易日期。 */

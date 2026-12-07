@@ -82,6 +82,21 @@ def test_short_dual_algorithm_real_models_and_probability_only(short_models):
         assert metrics["test"]["samples"] == record["split"]["test_count"]
         assert len(metrics["test"]["reliability_curve"]) == 10
         assert metrics["test"]["observations_are_independent"] is False
+        assert record["prediction_model_role"] == "FUND_FORWARD_PRODUCTION"
+        assert record["evaluation_training_cutoff"] < record["split"]["test_start"]
+        production = record["production_training_range"]
+        if record["calibration_scheme"] == "PLATT":
+            assert production["fit"]["last_label_date"] < production["calibration"]["start"]
+            assert production["calibration"]["last_label_date"] == record["data_available_through"]
+            assert payload["calibrator"].coef_[0, 0] > 0
+        else:
+            assert record["training_cutoff"] == record["data_available_through"]
+        assert record["training_cutoff"] > record["evaluation_training_cutoff"]
+        for fold in metrics["walk_forward"]:
+            if fold["status"] == "SUCCEEDED":
+                assert fold["history"]["last_label_date"] < fold["test"]["start"]
+                assert fold["test"]["last_label_date"] < record["split"]["test_start"]
+                assert fold["frequency_baseline"]["samples"] == fold["metrics"]["samples"]
 
 
 def test_short_single_class_reports_failure_per_algorithm(tmp_path, monkeypatch):
@@ -113,14 +128,21 @@ def test_short_final_holdout_cannot_change_fit_or_calibration(short_models, algo
         trained["metrics"]["calibration_candidates"]
         == baseline["metrics"]["calibration_candidates"]
     )
-    assert trained["calibration_scheme"] == baseline["calibration_scheme"]
+    assert trained["evaluation_calibration_scheme"] == baseline["evaluation_calibration_scheme"]
     assert trained["metrics"]["test"] != baseline["metrics"]["test"]
-    first = load_fund_model(baseline, "460300")
-    second = load_fund_model(trained, "460300")
+    first = load_fund_model(baseline, "460300", evaluation=True)
+    second = load_fund_model(trained, "460300", evaluation=True)
     fixed = fund_frame(data, "460300").iloc[-50:]
     np.testing.assert_array_equal(
         short_probability(first["model"], fixed, first["calibrator"]),
         short_probability(second["model"], fixed, second["calibrator"]),
+    )
+    # 生产模型必须能学习最新成熟样本，不能为通过历史隔离测试而继续部署旧树模型。
+    production_first = load_fund_model(baseline, "460300")
+    production_second = load_fund_model(trained, "460300")
+    assert not np.array_equal(
+        short_probability(production_first["model"], fixed),
+        short_probability(production_second["model"], fixed),
     )
 
 

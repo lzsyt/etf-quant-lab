@@ -15,6 +15,7 @@ from etf_ai import providers
 from etf_ai.evidence import EVIDENCE_VERSION, _sha256, _source_identity, _spans
 from etf_ai.model_settings import ModelSelection
 from etf_ai.providers import Settings
+from etf_ai.relevance import official_rate_targets
 from etf_ai.schemas import NewsItem
 
 DOMAIN = "GOLD_LONG_TERM"
@@ -97,7 +98,9 @@ def _select(request):
             text,
             re.IGNORECASE,
         )
-        if not mechanism:
+        scope = official_rate_targets(item)
+        matches = "Au99.99" in scope if scope is not None else mechanism
+        if not matches:
             reason = reason or "NO_GOLD_MACRO_MECHANISM"
         if item.content_sha256 in seen:
             reason = reason or "DUPLICATE_CONTENT"

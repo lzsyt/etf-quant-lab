@@ -13,8 +13,18 @@ const assets = ref<Row[]>([]),
   participants = ref<Row[]>([]);
 const catalogBusy = ref(true),
   catalogError = ref("");
-const busy = ref(false),
-  recordsError = ref(""),
+const recordsBusy = ref(false),
+  trendBusy = ref(false),
+  evaluationBusy = ref(false),
+  newsBusy = ref(false);
+const busy = computed(
+  () =>
+    recordsBusy.value ||
+    trendBusy.value ||
+    evaluationBusy.value ||
+    newsBusy.value,
+);
+const recordsError = ref(""),
   trendError = ref(""),
   evaluationError = ref("");
 const records = ref<Row[]>([]),
@@ -407,12 +417,15 @@ async function loadTrend(
     quality: r.quality_status,
   }));
 }
-/** 一次筛选读取同一上下文；快速切换时旧请求没有提交页面状态的资格。 */
+/** 各分区独立提交同一筛选的数据；快速切换时旧请求不得覆盖新数据或关闭新加载状态。 */
 async function load() {
   if (!asset.value || !contextKey.value) return;
   const ticket = ++generation,
     query = contextKey.value;
-  busy.value = true;
+  recordsBusy.value = true;
+  trendBusy.value = true;
+  evaluationBusy.value = true;
+  newsBusy.value = true;
   recordsError.value = "";
   trendError.value = "";
   evaluationError.value = "";
@@ -422,25 +435,50 @@ async function load() {
   evaluation.value = {};
   pagination.value = {};
   latestNews.value = null;
-  const results = await Promise.allSettled([
-    api(`/forecast/records?${query}&limit=50&offset=0`),
-    loadTrend(asset.value, mode.value),
-    api(`/forecast/evaluations?${query}`),
-    api(`/forecast/news?${query}`),
+  await Promise.all([
+    api(`/forecast/records?${query}&limit=50&offset=0`)
+      .then((data) => {
+        if (ticket !== generation) return;
+        records.value = data.records;
+        pagination.value = data.pagination || {};
+      })
+      .catch((error) => {
+        if (ticket === generation) recordsError.value = message(error);
+      })
+      .finally(() => {
+        if (ticket === generation) recordsBusy.value = false;
+      }),
+    loadTrend(asset.value, mode.value)
+      .then((data) => {
+        if (ticket === generation) observations.value = data;
+      })
+      .catch((error) => {
+        if (ticket === generation) trendError.value = message(error);
+      })
+      .finally(() => {
+        if (ticket === generation) trendBusy.value = false;
+      }),
+    api(`/forecast/evaluations?${query}`)
+      .then((data) => {
+        if (ticket === generation) evaluation.value = data;
+      })
+      .catch((error) => {
+        if (ticket === generation) evaluationError.value = message(error);
+      })
+      .finally(() => {
+        if (ticket === generation) evaluationBusy.value = false;
+      }),
+    api(`/forecast/news?${query}`)
+      .then((data) => {
+        if (ticket === generation) latestNews.value = data.analysis || data;
+      })
+      .catch((error) => {
+        if (ticket === generation) newsError.value = message(error);
+      })
+      .finally(() => {
+        if (ticket === generation) newsBusy.value = false;
+      }),
   ]);
-  if (ticket !== generation) return;
-  if (results[0].status === "fulfilled") {
-    records.value = results[0].value.records;
-    pagination.value = results[0].value.pagination || {};
-  } else recordsError.value = message(results[0].reason);
-  if (results[1].status === "fulfilled") observations.value = results[1].value;
-  else trendError.value = message(results[1].reason);
-  if (results[2].status === "fulfilled") evaluation.value = results[2].value;
-  else evaluationError.value = message(results[2].reason);
-  if (results[3].status === "fulfilled")
-    latestNews.value = results[3].value.analysis || results[3].value;
-  else newsError.value = message(results[3].reason);
-  busy.value = false;
 }
 /** 分页只追加当前筛选记录，不隐藏服务端的样本截断信息。 */
 async function loadMore() {
@@ -660,7 +698,7 @@ onMounted(loadCatalog);
             type="error"
             :closable="false"
           />
-          <el-skeleton v-else-if="busy" :rows="4" animated />
+          <el-skeleton v-else-if="trendBusy" :rows="4" animated />
           <Chart
             v-else-if="observations.length"
             :option="chart"
@@ -717,7 +755,7 @@ onMounted(loadCatalog);
             type="error"
             :closable="false"
           />
-          <el-skeleton v-else-if="busy" :rows="3" animated />
+          <el-skeleton v-else-if="recordsBusy" :rows="3" animated />
           <div v-else-if="latest.length" class="forecast-results">
             <article
               v-for="row in latest"
@@ -801,7 +839,7 @@ onMounted(loadCatalog);
               type="error"
               :closable="false"
             />
-            <el-skeleton v-else-if="busy" :rows="3" animated />
+            <el-skeleton v-else-if="newsBusy" :rows="3" animated />
             <ForecastEvidence v-else :analysis="latestNews" />
           </section>
           <template v-else>
@@ -900,7 +938,7 @@ onMounted(loadCatalog);
                 </p>
               </div>
             </template>
-            <p v-else-if="!busy" class="muted">
+            <p v-else-if="!recordsBusy" class="muted">
               有冻结预测后，可在这里逐条核对历史依据。
             </p>
           </template>
@@ -940,7 +978,7 @@ onMounted(loadCatalog);
             type="error"
             :closable="false"
           />
-          <el-skeleton v-else-if="busy" :rows="4" animated />
+          <el-skeleton v-else-if="evaluationBusy" :rows="4" animated />
           <template v-else>
             <section
               v-if="

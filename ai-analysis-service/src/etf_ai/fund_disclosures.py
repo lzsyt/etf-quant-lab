@@ -4,7 +4,6 @@ import hashlib
 import io
 import re
 import time
-from datetime import timedelta
 from urllib.parse import urljoin, urlparse
 
 import httpx
@@ -15,6 +14,7 @@ from pypdf.errors import PyPdfError
 from etf_ai.news import make_item, safe_url
 from etf_ai.sources import (
     MAX_CONTENT,
+    NEWS_LOOKBACK,
     USER_AGENT,
     SourceError,
     _error_code,
@@ -59,7 +59,7 @@ def pdf_excerpt(data, deadline):
 
 
 def collect_chinaamc(client, source, fetched, deadline, audit, robots):
-    """固定基金列表、同域公告及PDF双日期校验，每批最多两篇近七天公告。"""
+    """固定基金列表、同域公告及PDF双日期校验，每批最多两篇近24小时公告。"""
     _respect_crawl_delay(robots, deadline)
     response = _request(client, source["url"], deadline)
     response.raise_for_status()
@@ -85,7 +85,7 @@ def collect_chinaamc(client, source, fetched, deadline, audit, robots):
             published, precision = source_date(listed_date, observed_at=fetched)
             if published > fetched:
                 raise SourceError("NOT_YET_AVAILABLE")
-            if published < fetched - timedelta(days=7):
+            if published < fetched - NEWS_LOOKBACK:
                 raise SourceError("STALE_NEWS")
             if attempts >= 2:
                 raise SourceError("SOURCE_ITEM_LIMIT")

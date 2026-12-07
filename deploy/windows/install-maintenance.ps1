@@ -19,5 +19,5 @@ $trigger = New-ScheduledTaskTrigger -Daily -At '02:00'
 $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 30)
 Register-ScheduledTask -TaskName 'ETFQuantLab-Maintenance' -Action $action -Trigger $trigger `
-    -Principal $principal -Settings $settings -Description 'ETF daily backup and rotated log retention' -Force | Out-Null
+    -Principal $principal -Settings $settings -Description 'ETF daily health check and rotated log retention; no database backup' -Force | Out-Null
 Write-Output 'Daily unattended maintenance registered at 02:00 server local time.'

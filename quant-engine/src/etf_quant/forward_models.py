@@ -15,18 +15,18 @@ import joblib
 import numpy as np
 import pandas as pd
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
-from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import TimeSeriesSplit
 from xgboost import XGBClassifier
 
 from etf_quant.features import FEATURES
+from etf_quant.model_validation import CALIBRATION_POLICY, positive_calibrator
 from etf_quant.models import MODEL_LOCK, estimator, logit, metrics, prepare
 from etf_quant.schemas import Bar
 
 LABEL_VERSION = "OPEN_TO_OPEN_H1_V1"
 TARGET_SEMANTICS = "NEXT_OPEN_TO_FOLLOWING_OPEN_PRICE_UP"
 PROTOCOL_VERSION = "OPEN_NET_REBALANCE_V1"
-TRAINING_VERSION = "open-target-calibration-candidates-v1"
+TRAINING_VERSION = "open-target-monotone-calibration-v2"
 MARKET_ZONE = ZoneInfo("Asia/Shanghai")
 CANDIDATES = (0, 20, 60, 120)
 
@@ -211,6 +211,8 @@ def probability_diagnostics(labels, probabilities, raw=None) -> dict:
     if not len(y) or not np.isfinite(p).all() or (p < 0).any() or (p > 1).any():
         raise ValueError("INVALID_PROBABILITY_DIAGNOSTIC_INPUT")
     report = metrics(y, p)
+    report["always_up_accuracy"] = float(np.mean(y > 0))
+    report["always_non_up_accuracy"] = float(np.mean(y <= 0))
     bins = []
     for index in range(10):
         lower, upper = index / 10, (index + 1) / 10
@@ -244,9 +246,32 @@ def _fit_candidate(model, pool: pd.DataFrame, size: int, seed: int):
     section = pool.iloc[-size:]
     if section.target.nunique() < 2:
         return None, section, "SINGLE_CLASS_CALIBRATION"
-    calibrator = LogisticRegression(random_state=seed, max_iter=500)
-    calibrator.fit(logit(_raw(model, section)), section.target)
-    return calibrator, section, None
+    calibrator, reason = positive_calibrator(_raw(model, section), section.target, seed)
+    return calibrator, section, reason
+
+
+def _production_fit(sample, algorithm, seed, selected_size):
+    """按冻结方案重训近期生产模型；近期校准失效时明确回退RAW并使用全部近期样本。"""
+    recent = sample.iloc[-504:]
+    calibration = recent.iloc[-selected_size:] if selected_size else recent.iloc[:0]
+    fit = (
+        purge_before_time(recent.iloc[:-selected_size], calibration.feature_at.iloc[0])
+        if selected_size
+        else recent
+    )
+    if fit.target.nunique() < 2:
+        raise ValueError("PRODUCTION_SINGLE_CLASS_FIT")
+    model = estimator(algorithm, seed)
+    model.fit(fit[FEATURES], fit.target)
+    calibrator, _, reason = _fit_candidate(model, calibration, selected_size, seed)
+    if reason:
+        # 回退依据只来自生产期校准数据，不改历史评估的选型或成绩。
+        fit, calibration = recent, recent.iloc[:0]
+        model = estimator(algorithm, seed)
+        model.fit(fit[FEATURES], fit.target)
+        calibrator, selected_size = None, 0
+    scheme = "RAW" if selected_size == 0 else f"PLATT_{selected_size}"
+    return model, calibrator, fit, calibration, scheme, reason
 
 
 def _walk_forward(sample: pd.DataFrame, algorithm: str, seed: int) -> list:
@@ -280,13 +305,33 @@ def _walk_forward(sample: pd.DataFrame, algorithm: str, seed: int) -> list:
                     (diagnostic["brier_score"], diagnostic["log_loss"], size, calibrator)
                 )
         _, _, selected_size, calibrator = min(options, key=lambda option: option[:3])
+        reference = probability_diagnostics(test.target, _calibrated(_raw(model, test), calibrator))
+        try:
+            model, calibrator, production_fit, production_calibration, scheme, reason = (
+                _production_fit(history, algorithm, seed, selected_size)
+            )
+        except ValueError as error:
+            if str(error) != "PRODUCTION_SINGLE_CLASS_FIT":
+                raise
+            folds.append({**evidence, "status": "SKIPPED", "reason": str(error)})
+            continue
         raw = _raw(model, test)
+        frequency = float(production_fit.target.mean())
         folds.append(
             {
                 **evidence,
                 "status": "SUCCEEDED",
                 "selected_calibration": "RAW" if selected_size == 0 else f"PLATT_{selected_size}",
+                "production_calibration": scheme,
+                "production_calibration_reason": reason,
+                "production_fit": _range(production_fit),
+                "production_calibration_range": _range(production_calibration),
                 "metrics": probability_diagnostics(test.target, _calibrated(raw, calibrator), raw),
+                "raw_metrics": probability_diagnostics(test.target, raw),
+                "static_reference": reference,
+                "frequency_baseline": probability_diagnostics(
+                    test.target, np.full(len(test), frequency)
+                ),
             }
         )
     return folds
@@ -315,7 +360,7 @@ def train_forward_model(request: ForwardTrainRequest) -> dict:
         frozen_request = request.model_dump(mode="json")
         source_digests = {
             name: _sha(Path(__file__).with_name(name))
-            for name in ("forward_models.py", "features.py", "models.py")
+            for name in ("forward_models.py", "features.py", "models.py", "model_validation.py")
         }
         # 身份包含标签、协议、完整输入、真实截止、代码及依赖；同任务重试复用原工件。
         identity_source = {
@@ -378,29 +423,21 @@ def train_forward_model(request: ForwardTrainRequest) -> dict:
         test_probability = _calibrated(raw_test, evaluation_calibrator)
         frequency = float(fit.target.mean())
         final_metrics = probability_diagnostics(test.target, test_probability, raw_test)
-        recent = sample.iloc[-504:]
-        if selected_size:
-            production_calibration = recent.iloc[-selected_size:]
-            production_fit = purge_before_time(
-                recent.iloc[:-selected_size], production_calibration.feature_at.iloc[0]
-            )
-        else:
-            production_fit, production_calibration = recent, recent.iloc[:0]
-        if production_fit.target.nunique() < 2:
-            raise ValueError("PRODUCTION_SINGLE_CLASS_FIT")
-        production_model = estimator(request.algorithm, request.seed)
-        production_model.fit(production_fit[FEATURES], production_fit.target)
-        production_calibrator, _, reason = _fit_candidate(
-            production_model, production_calibration, selected_size, request.seed
-        )
-        if reason:
-            raise ValueError("PRODUCTION_" + reason)
+        (
+            production_model,
+            production_calibrator,
+            production_fit,
+            production_calibration,
+            production_scheme,
+            production_reason,
+        ) = _production_fit(sample, request.algorithm, request.seed, selected_size)
         now = datetime.now(UTC).isoformat()
         parameters = {
             "estimator": production_model.get_params(),
             "calibration_candidates": ["RAW", "PLATT_20", "PLATT_60", "PLATT_120"],
             "selection_rule": "VALIDATION_BRIER_THEN_LOG_LOSS_THEN_PREDECLARED_ORDER",
             "selected_calibration": selected,
+            "calibration_policy": CALIBRATION_POLICY,
             "production_window": 504,
             "evaluation_split": [0.6, 0.1, 0.1, 0.2],
             "threshold_search": False,
@@ -438,7 +475,9 @@ def train_forward_model(request: ForwardTrainRequest) -> dict:
             },
             "fit_data_cutoff": _range(production_fit)["last_label_date"],
             "calibration_data_cutoff": _range(production_calibration)["last_label_date"],
-            "calibration_scheme": selected,
+            "calibration_scheme": production_scheme,
+            "evaluation_calibration_scheme": selected,
+            "production_calibration_reason": production_reason,
             "hyperparameters": parameters,
             "model_parameter_version": hashlib.sha256(
                 json.dumps(parameters, sort_keys=True).encode()

@@ -1,7 +1,7 @@
 param([string]$Root = 'C:\ETFQuantLab')
 . "$PSScriptRoot\common.ps1"
 Assert-EtfRoot $Root
-& "$PSScriptRoot\backup.ps1" -Root $Root
+# 每日维护不再执行备份；应用回退副本只在实际发布时由deploy.ps1创建。
 # 只清理已轮转的旧日志，不删除数据库、研究、预测、订单、模型或备份。
 $cutoff = (Get-Date).AddDays(-30)
 Get-ChildItem "$Root\logs" -File -Recurse | Where-Object {

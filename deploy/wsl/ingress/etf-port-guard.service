@@ -1,0 +1,12 @@
+[Unit]
+Description=Restrict ETF FRP upstream to local Nginx
+Before=frps.service
+After=network-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/etf-port-guard
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

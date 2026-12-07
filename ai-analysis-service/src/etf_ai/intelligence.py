@@ -7,7 +7,7 @@ from difflib import SequenceMatcher
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from etf_ai.relevance import ADMIN_TERMS, INDEX_TERMS
+from etf_ai.relevance import ADMIN_TERMS, INDEX_TERMS, official_rate_targets
 
 SELECTION_VERSION = "news-selection-v2.1"
 MAX_ARTICLES = 15
@@ -95,6 +95,8 @@ OFFICIAL_HOSTS = {
     "www.csrc.gov.cn",
     "www.stats.gov.cn",
     "www.mof.gov.cn",
+    "zwgls.mof.gov.cn",
+    "www.federalreserve.gov",
 }
 
 
@@ -134,6 +136,12 @@ def enrich_item(item, cutoff):
         if administrative
         else "NO_SUPPORTED_ETF_TOPIC"
     )
+    scope = official_rate_targets(item)
+    if scope is not None:
+        category = "MONETARY_POLICY" if item.source_name == "FED_FOMC" else "FISCAL_POLICY"
+        symbols = list(scope)
+        relevant = bool(scope)
+        reason = "ASSET_RATE_CONTEXT" if relevant else "NO_SUPPORTED_ETF_TOPIC"
     reasons, score = [], 0
     if relevant:
         if urlsplit(str(item.source_url)).hostname in OFFICIAL_HOSTS:

@@ -16,7 +16,7 @@ from etf_ai import providers
 from etf_ai.evidence import EVIDENCE_VERSION, _sha256, _source_identity, _spans
 from etf_ai.model_settings import ModelSelection
 from etf_ai.providers import Settings
-from etf_ai.relevance import ADMIN_TERMS, INDEX_TERMS, MACRO_TERMS
+from etf_ai.relevance import ADMIN_TERMS, INDEX_TERMS, MACRO_TERMS, official_rate_targets
 from etf_ai.schemas import NewsItem
 
 DOMAIN = "INDEPENDENT_MARKET_FORECAST"
@@ -257,7 +257,12 @@ def _select(request):
             + " "
             + str(item.metadata.get("content", ""))
         )
-        if not any(term.lower() in text.lower() for term in keywords):
+        scope = official_rate_targets(item)
+        matches = (
+            request.asset in scope if scope is not None
+            else any(term.lower() in text.lower() for term in keywords)
+        )
+        if not matches:
             reason = reason or "NO_ASSET_RELEVANCE"
         if any(term in item.title for term in ADMIN_TERMS):
             reason = reason or "ADMINISTRATIVE_NEWS"

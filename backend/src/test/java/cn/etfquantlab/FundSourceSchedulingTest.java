@@ -7,6 +7,7 @@ import static org.mockito.Mockito.when;
 
 import cn.etfquantlab.api.QuantClient;
 import cn.etfquantlab.api.Store;
+import cn.etfquantlab.forecast.ForecastRunService;
 import cn.etfquantlab.forward.ForwardNews;
 import cn.etfquantlab.forward.ForwardService;
 import cn.etfquantlab.fund.FundResearchService;
@@ -20,6 +21,7 @@ import cn.etfquantlab.scheduling.TaskService;
 import cn.etfquantlab.strategy.ResearchService;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -57,24 +59,24 @@ class FundSourceSchedulingTest {
         }
     }
 
-    /** 一分钟调度检查不等于一次采集；同十五分钟桶和重启重放只保留一个任务。 */
+    /** 同一晚重放只保留一轮，且采集任务不再自行派生第二轮基金分析。 */
     @Test
-    void pollBucketsArePersistentAndDoNotDirectlyAnalyze() {
+    void nightlyCollectionIsPersistentAndDoesNotCreateExtraFollowups() {
         TaskService worker = worker();
         try {
             FundScheduler scheduler = new FundScheduler(worker, funds, store, true);
-            scheduler.schedule(Instant.parse("2040-02-01T02:01:00Z"));
-            scheduler.schedule(Instant.parse("2040-02-01T02:12:00Z"));
+            scheduler.schedule(Instant.parse("2040-02-01T15:00:00Z"));
+            scheduler.schedule(Instant.parse("2040-02-01T15:00:30Z"));
             new FundScheduler(worker, funds, store, true)
-                    .schedule(Instant.parse("2040-02-01T02:14:00Z"));
+                    .schedule(Instant.parse("2040-02-01T15:00:40Z"));
             assertThat(activeCount("NEWS_COLLECT")).isEqualTo(1);
-            scheduler.schedule(Instant.parse("2040-02-01T02:15:00Z"));
+            scheduler.schedule(Instant.parse("2040-02-02T15:00:00Z"));
             assertThat(activeCount("NEWS_COLLECT")).isEqualTo(2);
             assertThat(activeCount("FUND_NEWS")).isZero();
-            assertThat(activeCount("FUND_NAV")).isZero();
+            assertThat(activeCount("FUND_NAV")).isEqualTo(6);
             assertThat(
                             store.db.queryForObject(
-                                    "select bool_and((request->>'fund_followup')::boolean) from task_execution "
+                                    "select bool_and(request->>'fund_followup' is null and request->>'nightly_date' is not null) from task_execution "
                                             + "where status='QUEUED' and task_type='NEWS_COLLECT'",
                                     Boolean.class))
                     .isTrue();
@@ -84,26 +86,29 @@ class FundSourceSchedulingTest {
         }
     }
 
-    /** 错误配置的一分钟检查被夹到五分钟采集下限，不造成逐分钟来源请求。 */
+    /** 白天及原7/21点时段都不创建任务，前一天停机不会在白天补跑。 */
     @Test
-    void pollIntervalHasFiveMinuteMinimum() {
+    void missedNightDoesNotCatchUpDuringDaytime() {
         TaskService worker = worker();
         try {
             FundScheduler scheduler = new FundScheduler(worker, funds, store, true);
-            ReflectionTestUtils.setField(scheduler, "newsPollMinutes", 1);
-            scheduler.schedule(Instant.parse("2040-02-01T02:01:00Z"));
-            scheduler.schedule(Instant.parse("2040-02-01T02:04:00Z"));
-            assertThat(activeCount("NEWS_COLLECT")).isEqualTo(1);
-            scheduler.schedule(Instant.parse("2040-02-01T02:05:00Z"));
-            assertThat(activeCount("NEWS_COLLECT")).isEqualTo(2);
+            for (int hour : List.of(0, 6, 7, 10, 16, 21, 22)) {
+                scheduler.schedule(
+                        LocalDate.of(2040, 2, 2)
+                                .atTime(hour, 0)
+                                .atZone(java.time.ZoneId.of("Asia/Shanghai"))
+                                .toInstant());
+            }
+            assertThat(activeCount("NEWS_COLLECT")).isZero();
+            assertThat(activeCount("FUND_NAV")).isZero();
         } finally {
             worker.closeHeartbeat();
         }
     }
 
-    /** 净值、训练、预测和评价仍使用原7/21/23窗口，原窗口不直接触发基金收费。 */
+    /** 净值、预测和评价只在23点排一次，月训练键仍保持原周期。 */
     @Test
-    void navWindowsStaySeparateFromNewsAnalysis() {
+    void navAndPredictionsUseOneNightlyWindow() {
         TaskService worker = worker();
         try {
             FundScheduler scheduler = new FundScheduler(worker, funds, store, true);
@@ -115,11 +120,11 @@ class FundSourceSchedulingTest {
                 scheduler.schedule(Instant.parse(instant));
                 scheduler.schedule(Instant.parse(instant).plusSeconds(60));
             }
-            assertThat(activeCount("FUND_NAV")).isEqualTo(9);
+            assertThat(activeCount("FUND_NAV")).isEqualTo(3);
             assertThat(activeCount("FUND_TRAIN")).isEqualTo(3);
-            assertThat(activeCount("FUND_FORECAST")).isEqualTo(9);
-            assertThat(activeCount("FUND_EVALUATE")).isEqualTo(9);
-            assertThat(activeCount("NEWS_COLLECT")).isEqualTo(3);
+            assertThat(activeCount("FUND_FORECAST")).isEqualTo(3);
+            assertThat(activeCount("FUND_EVALUATE")).isEqualTo(3);
+            assertThat(activeCount("NEWS_COLLECT")).isEqualTo(1);
             assertThat(activeCount("FUND_NEWS")).isZero();
         } finally {
             worker.closeHeartbeat();
@@ -218,6 +223,45 @@ class FundSourceSchedulingTest {
                 .put("published_at", Instant.now().minusSeconds(60).toString())
                 .put("fetched_at", Instant.now().minusSeconds(30).toString());
         return result;
+    }
+
+    /** 不同轮询的相同新闻不再创建九个新批次；抓取时间变化无效，内容修订仍触发。 */
+    @Test
+    void unifiedNewsUsesContentIdentityAcrossPollsAndRestarts() {
+        ObjectNode first = realCollection();
+        ((ObjectNode) first.path("items").path(0)).put("id", "storage-test-" + UUID.randomUUID());
+        ((ObjectNode) first.path("items").path(0)).put("title", "原始内容");
+        ForecastRunService runs = mock(ForecastRunService.class);
+        when(runs.enabled()).thenReturn(true);
+        int before =
+                store.db.queryForObject(
+                        "select count(*) from task_execution where task_type='FORECAST_RUN'",
+                        Integer.class);
+        for (int poll = 0; poll < 3; poll++) {
+            ObjectNode collected = first.deepCopy();
+            ((ObjectNode) collected.path("items").path(0))
+                    .put("fetched_at", Instant.now().minusSeconds(1).toString());
+            if (poll == 2) ((ObjectNode) collected.path("items").path(0)).put("title", "内容已修订");
+            when(news.collect()).thenReturn(collected);
+            TaskService worker = worker();
+            ReflectionTestUtils.setField(worker, "forecastRuns", runs);
+            try {
+                UUID parent = enqueueCollection(worker, true);
+                worker.consume();
+                assertThat(status(parent)).isEqualTo("SUCCEEDED");
+                assertThat(
+                                store.db.queryForObject(
+                                        "select count(*) from task_execution where task_type='FORECAST_RUN'",
+                                        Integer.class))
+                        .isEqualTo(before + (poll == 2 ? 18 : 9));
+                // 子任务不执行，只验证真实入队与业务键去重，不触发模型。
+                store.db.update(
+                        "update task_execution set status='SUCCEEDED' where task_type='FORECAST_RUN' and status='QUEUED'");
+            } finally {
+                worker.closeHeartbeat();
+            }
+        }
+        verifyNoInteractions(quant);
     }
 
     /** 使用真实事务队列，所有业务协作者为隔离替身。 */

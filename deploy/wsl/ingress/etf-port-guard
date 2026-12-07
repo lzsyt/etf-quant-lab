@@ -1,0 +1,7 @@
+#!/bin/sh
+# FRPS 的其他代理沿用原监听方式；仅保护 ETF 新增的 19441 上游端口。
+set -eu
+for etf_tool in /usr/sbin/iptables /usr/sbin/ip6tables; do
+    "$etf_tool" -w 10 -C INPUT ! -i lo -p tcp --dport 19441 -j REJECT 2>/dev/null ||
+        "$etf_tool" -w 10 -I INPUT 1 ! -i lo -p tcp --dport 19441 -j REJECT
+done

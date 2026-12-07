@@ -1,0 +1,17 @@
+[Unit]
+Description=ETF WSL independent PostgreSQL 16
+Before=etf-wsl-engine.service etf-wsl-backend.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/projects/etf-quant-lab/deploy/wsl/run_service.py postgres
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGINT
+KillMode=mixed
+TimeoutStopSec=180
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

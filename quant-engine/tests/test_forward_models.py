@@ -259,7 +259,7 @@ def test_final_test_label_change_does_not_change_selected_scheme_or_probabilitie
     modified.bars[-1].open *= Decimal("1.001")
     after = train_forward_model(modified)
     assert before["id"] != after["id"]
-    assert before["calibration_scheme"] == after["calibration_scheme"]
+    assert before["evaluation_calibration_scheme"] == after["evaluation_calibration_scheme"]
     assert [row["probability"] for row in before["oos_predictions"]] == [
         row["probability"] for row in after["oos_predictions"]
     ]

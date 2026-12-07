@@ -495,6 +495,87 @@ def test_native_sge_uses_fixed_request_once_without_identity_overrides(monkeypat
     assert options["timeout"] == 25 and "shell" not in options
 
 
+def test_wsl_explicit_native_client_is_selected_before_request(monkeypatch):
+    """WSL部署显式指定本机原生客户端，来源记录保留真实传输方式且不先探测HTTPX。"""
+    from etf_quant import gold_data
+
+    executable = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+    monkeypatch.setenv("ETF_SGE_POWERSHELL", executable)
+    monkeypatch.setattr(gold_data.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(gold_data, "SERIES", {BENCHMARK: gold_data.SERIES[BENCHMARK]})
+    calls = []
+
+    def run(command, **options):
+        """只返回一个合成公开行情，不启动真实PowerShell或网络请求。"""
+        calls.append(command)
+        return subprocess.CompletedProcess(
+            command, 0, '{"time":[["2020-01-02","100","101","99","102"]]}', ""
+        )
+
+    monkeypatch.setattr(gold_data.subprocess, "run", run)
+    monkeypatch.setattr(
+        gold_data.httpx.Client,
+        "post",
+        lambda *args, **kwargs: pytest.fail("显式原生客户端不应先请求HTTPX"),
+    )
+    result = sync_gold(GoldSyncRequest())
+    assert len(calls) == 1 and calls[0][0] == executable
+    assert result["observations"][0]["value"] == "101"
+    assert result["sources"][0]["transport"] == "WINDOWS_INVOKE_WEBREQUEST"
+    assert result["sources"][0]["error"] is None
+
+
+def test_wsl_missing_explicit_client_fails_without_httpx_fallback(monkeypatch):
+    """明确选择的宿主客户端不可用时保留失败，不切换网络或伪造成功来源。"""
+    from etf_quant import gold_data
+
+    monkeypatch.setenv("ETF_SGE_POWERSHELL", "/missing/powershell.exe")
+    monkeypatch.setattr(gold_data.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(gold_data, "SERIES", {BENCHMARK: gold_data.SERIES[BENCHMARK]})
+
+    def run(command, **options):
+        """模拟WSL无法启动宿主进程的操作系统错误。"""
+        raise FileNotFoundError("private-path-must-not-leak")
+
+    monkeypatch.setattr(gold_data.subprocess, "run", run)
+    monkeypatch.setattr(
+        gold_data.httpx.Client,
+        "post",
+        lambda *args, **kwargs: pytest.fail("客户端不可用时不得回退HTTPX"),
+    )
+    result = sync_gold(GoldSyncRequest())
+    assert result["observations"] == []
+    source = result["sources"][0]
+    assert source["transport"] == "WINDOWS_INVOKE_WEBREQUEST"
+    assert source["status"] == "FAILED"
+    assert source["error"] == "SGE_NATIVE_CLIENT_UNAVAILABLE"
+    assert "private-path" not in json.dumps(result)
+
+
+def test_linux_without_explicit_native_client_keeps_httpx(monkeypatch):
+    """普通Linux未配置宿主客户端时仍使用既有HTTPX路径。"""
+    from etf_quant import gold_data
+
+    monkeypatch.delenv("ETF_SGE_POWERSHELL", raising=False)
+    monkeypatch.setattr(gold_data.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(gold_data, "SERIES", {BENCHMARK: gold_data.SERIES[BENCHMARK]})
+    monkeypatch.setattr(
+        gold_data.subprocess,
+        "run",
+        lambda *args, **kwargs: pytest.fail("未配置原生客户端不得启动PowerShell"),
+    )
+
+    def post(client, url, **options):
+        """替换单次请求，保留原固定地址与请求参数的断言。"""
+        assert url == gold_data.SGE_URL and options["data"] == {"instid": "Au99.99"}
+        return httpx.Response(200, json={"time": []}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(gold_data.httpx.Client, "post", post)
+    result = sync_gold(GoldSyncRequest())
+    assert result["sources"][0]["transport"] == "HTTPX"
+    assert result["sources"][0]["error"] is None
+
+
 @pytest.mark.parametrize(
     "returncode,stdout,stderr,expected",
     [

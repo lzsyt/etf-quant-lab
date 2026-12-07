@@ -131,7 +131,7 @@ public class GoldView {
                         "scheduling_enabled",
                         scheduling,
                         "schedule",
-                        "北京时间每日21:00增量；周一22:30研究预测；每月夜间重训，可由部署配置调整",
+                        "北京时间每日23:00统一采集后增量；按周研究预测、按月训练；错过等下一晚，白天不补跑",
                         "tasks",
                         store.db.query(
                                 "select jsonb_build_object('id',id,'task_type',task_type,'status',status,"

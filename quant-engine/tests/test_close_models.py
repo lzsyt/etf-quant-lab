@@ -175,6 +175,17 @@ def test_dual_regression_models_metadata_and_current_inference(close_data, close
         assert record["label_version"] == "CLOSE_TO_CLOSE_H20_H60_V1"
         assert record["metrics"]["selection_frozen_before_test"] is True
         assert record["metrics"]["test"]["samples"] == record["training_range"]["test"]["samples"]
+        assert record["fit_data_cutoff"] == record["data_cutoff"]
+        assert record["fit_data_cutoff"] > record["evaluation_fit_data_cutoff"]
+        for fold in record["metrics"]["walk_forward"]:
+            if fold["status"] == "SUCCEEDED":
+                assert (
+                    fold["production_fit"]["last_label_end_at"] < fold["test"]["first_feature_at"]
+                )
+                assert (
+                    fold["test"]["last_label_end_at"]
+                    < record["training_range"]["test"]["first_feature_at"]
+                )
         forecast = predict_close(predict_request(close_data, record))
         assert forecast["model_id"] == record["id"]
         assert Decimal(forecast["point_return"]).is_finite()
@@ -218,9 +229,12 @@ def test_close_final_holdout_does_not_change_fit_or_validation(
     assert changed["metrics"]["test"] != baseline["metrics"]["test"]
     frame, _, _ = labeled_close_frame(train_request(close_data))
     fixed = frame.dropna(subset=FEATURES).iloc[-50:][FEATURES]
-    _, first = load_close_model(baseline["id"])
-    _, second = load_close_model(changed["id"])
+    _, first = load_close_model(baseline["id"], evaluation=True)
+    _, second = load_close_model(changed["id"], evaluation=True)
     np.testing.assert_array_equal(first.predict(fixed), second.predict(fixed))
+    _, production_first = load_close_model(baseline["id"])
+    _, production_second = load_close_model(changed["id"])
+    assert not np.array_equal(production_first.predict(fixed), production_second.predict(fixed))
 
 
 def test_close_identity_and_artifact_tampering_rejected(close_data, close_records):

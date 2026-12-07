@@ -94,7 +94,7 @@ public class AnalysisService {
         return result;
     }
 
-    /** 新闻同时满足发布日期及实际抓取时间限制，只允许当前起的前瞻验证。 */
+    /** 新闻只取分析截止前24小时，且当时已经实际抓到，旧历史不会冒充本次新材料。 */
     public List<JsonNode> eligible(Instant cutoff) {
         return store.db.query(
                 "select row_to_json(n)::text from news_item n where nature='REAL'"
@@ -103,10 +103,10 @@ public class AnalysisService {
                 (rs, row) -> store.decode(rs.getString(1)),
                 Timestamp.from(cutoff),
                 Timestamp.from(cutoff),
-                Timestamp.from(cutoff.minusSeconds(7 * 86400)));
+                Timestamp.from(cutoff.minusSeconds(86400)));
     }
 
-    /** 新版先提供有界候选，再由同一Python规则去重排序；旧15条接口与历史记录不变。 */
+    /** 最近24小时的有界候选交由Python去重排序，历史新闻与冻结分析不回写。 */
     public List<JsonNode> candidates(Instant cutoff) {
         return store.db.query(
                 "select (to_jsonb(n)||jsonb_build_object('metadata',coalesce(m.details,'{}'::jsonb)))::text"
@@ -117,7 +117,7 @@ public class AnalysisService {
                 (rs, row) -> store.decode(rs.getString(1)),
                 Timestamp.from(cutoff),
                 Timestamp.from(cutoff),
-                Timestamp.from(cutoff.minusSeconds(7 * 86400)));
+                Timestamp.from(cutoff.minusSeconds(86400)));
     }
 
     /** 每日每配置至多发起一次；先持久预留，崩溃后不会再次盲目收费。 */

@@ -23,6 +23,7 @@ public class ForecastService {
     private static final List<String> FUNDS = List.of("460300", "007169", "008701");
     private static final List<String> ETFS = List.of("510300", "510500", "159915");
     private final Store store;
+    private final ForecastSnapshots snapshots;
 
     @Value("${etf.gpt-enabled:${ETF_GPT_ENABLED:false}}")
     private boolean gptEnabled;
@@ -30,6 +31,7 @@ public class ForecastService {
     /** SQL只使用固定表名和参数化筛选，所有外部输入先核对能力矩阵。 */
     public ForecastService(Store store) {
         this.store = store;
+        this.snapshots = new ForecastSnapshots(store);
     }
 
     /** 一个筛选完整描述资产、目标、期限及数据性质，避免同数字期限跨协议混评。 */
@@ -443,7 +445,8 @@ public class ForecastService {
                 "REAL".equals(mode)
                         ? store.db.query(
                                 "select jsonb_build_object('status',i.status,'execution_result',i.execution_result,"
-                                        + "'input',i.input_snapshot->'news_request','catalog',i.quote->'evidence_catalog',"
+                                        + "'input',i.input_snapshot->'news_request','shared_snapshot_id',i.shared_snapshot_id,"
+                                        + "'catalog',i.quote->'evidence_catalog',"
                                         + "'details',r.details,'error_code',i.error_code,'updated_at',i.updated_at)::text"
                                         + " from forecast_run_item i left join forecast_result r on r.id=i.result_id"
                                         + " where i.asset=? and i.target=? and i.horizon=? and i.scheme='DEEPSEEK'"
@@ -457,8 +460,18 @@ public class ForecastService {
             JsonNode latest = current.get(0);
             ObjectNode result;
             if (latest.path("details").isObject()) {
-                result = ForecastAnalysis.frozen(store.json, latest.path("details"));
+                ObjectNode details = latest.path("details").deepCopy();
+                snapshots.restoreEvidence(details);
+                result = ForecastAnalysis.frozen(store.json, details);
             } else {
+                if (latest.hasNonNull("shared_snapshot_id")) {
+                    ((ObjectNode) latest)
+                            .set(
+                                    "input",
+                                    snapshots
+                                            .load(latest.path("shared_snapshot_id").asText())
+                                            .path("news_request"));
+                }
                 ObjectNode raw = store.json.createObjectNode();
                 raw.set("result", latest.path("execution_result"));
                 raw.set("input_snapshot", latest.path("input"));
@@ -672,6 +685,15 @@ public class ForecastService {
 
     /** 普通列表仍按生成时间分页，不改变用户正在阅读的记录顺序。 */
     private List<JsonNode> read(Selection selection, int limit, int offset, UUID id) {
+        if (id == null && "unified".equals(source(selection))) {
+            ReadQuery page = unifiedQuery(selection, null, limit, offset);
+            return store.db.query(
+                    "select payload::text from ("
+                            + page.sql()
+                            + ") selected order by generated_at desc,id desc",
+                    (rs, number) -> store.decode(rs.getString(1)),
+                    page.args().toArray());
+        }
         ReadQuery query = readQuery(selection, id);
         String sql =
                 "select payload::text from ("
@@ -814,32 +836,52 @@ public class ForecastService {
 
     /** 新目标只读统一冻结事实，旧目标可联合读取；同一投影保证分页与选优取样一致。 */
     private ReadQuery unifiedQuery(Selection selection, UUID id) {
-        String details = id == null ? "p.details-'evidence'-'input_snapshot'" : "p.details";
+        return unifiedQuery(selection, id, null, null);
+    }
+
+    /** 列表先按完整筛选分页；评价保留全部候选，但每条大JSON仅裁剪一次再参与选优。 */
+    private ReadQuery unifiedQuery(Selection selection, UUID id, Integer limit, Integer offset) {
+        List<Object> args =
+                new ArrayList<>(
+                        List.of(selection.asset(), selection.target(), selection.horizon()));
+        String candidates =
+                "select p.id,p.generated_at,p.scheme,p.details from forecast_result p"
+                        + " where p.asset=? and p.target=? and p.horizon=?";
+        if (id != null) {
+            candidates += " and p.id=?";
+            args.add(id);
+        }
+        if (limit != null) {
+            // 数据模式必须在分页之前校验，否则混合REAL/DEMO记录会造成缺页或漏记录。
+            candidates +=
+                    " and p.details->>'mode'=? order by p.generated_at desc,p.id desc limit ? offset ?";
+            args.addAll(List.of(selection.mode(), limit, offset));
+        }
+        // OFFSET 0 保留子查询边界，避免规划器内联后对每个字段重复解压和裁剪原始大JSON。
+        // 同时删除两个大字段；不能先to_jsonb整行再覆盖details，否则仍会复制完整冻结材料。
+        String compact =
+                "select id,generated_at,scheme,"
+                        + (id == null ? "details-array['evidence','input_snapshot']" : "details")
+                        + " as details from ("
+                        + candidates
+                        + ") candidates offset 0";
         String sql =
                 "select jsonb_build_object('source','unified','record',"
-                        + "to_jsonb(p)||jsonb_build_object('details',"
-                        + details
-                        + "),"
+                        + "jsonb_build_object('id',p.id,'generated_at',p.generated_at,'details',p.details),"
                         + "'actual',a.details) as payload,p.generated_at,p.id,p.scheme as eval_scheme,"
                         + "p.details->>'model_version' as eval_model,p.details->>'target_version' as eval_protocol,"
                         + "p.details->>'anchor_date' as eval_anchor,"
                         + "coalesce(a.details->>'actual_target_date',a.details->>'target_date',"
                         + "p.details->>'target_date') as eval_target,"
                         + "p.details->>'data_cutoff' as eval_cutoff,p.details->>'role'='PREDICTOR' as "
-                        + "eval_independent from forecast_result p "
+                        + "eval_independent from ("
+                        + compact
+                        + ") p "
                         + "left join lateral(select details from forecast_result_actual a where a.forecast_id=p.id"
-                        + " order by evaluated_at desc limit 1) a on true"
-                        + " where p.asset=? and p.target=? and p.horizon=? and p.details->>'mode'=?";
-        List<Object> args =
-                new ArrayList<>(
-                        List.of(
-                                selection.asset(),
-                                selection.target(),
-                                selection.horizon(),
-                                selection.mode()));
-        if (id != null) {
-            sql += " and p.id=?";
-            args.add(id);
+                        + " order by evaluated_at desc limit 1) a on true";
+        if (limit == null) {
+            sql += " where p.details->>'mode'=?";
+            args.add(selection.mode());
         }
         return new ReadQuery(sql, args);
     }
@@ -1135,6 +1177,7 @@ public class ForecastService {
     /** 统一结果保持冻结身份，成熟评价另行追加；真实生成时间必须早于目标结束。 */
     private JsonNode normalizeUnified(JsonNode row, Selection selection) {
         ObjectNode result = (ObjectNode) row.path("record").path("details").deepCopy();
+        snapshots.restoreEvidence(result);
         result.put("id", row.path("record").path("id").asText());
         result.put("source", "unified");
         if (List.of("DEEPSEEK", "GPT").contains(result.path("scheme").asText())

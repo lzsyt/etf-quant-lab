@@ -153,7 +153,9 @@ public class ConsoleController {
         Map<String, Object> result = new HashMap<>();
         result.put("mode", "PAPER_ONLY");
         result.put("scheduling_enabled", scheduling);
-        result.put("schedule", "Asia/Shanghai 17:30；启动补偿、每月串行训练");
+        result.put(
+                "schedule",
+                "北京时间每日23:00起按分钟检查并采集近24小时新闻后串行分析；错过23点窗口等下一晚，白天不自动补跑，06:00后不再领取自动任务；可手动补跑最近夜间任务");
         result.put("timezone", "Asia/Shanghai / storage UTC");
         result.put(
                 "jvm_used_mb",

@@ -220,7 +220,7 @@ test("日终任务显示真实失败原因及恢复安排", async ({ page }) => 
     page.getByText("日终行情缺失：2026-10-26，ETF 159915；已停止结算与预测"),
   ).toBeVisible();
   await expect(
-    page.getByText("当日交易时段结束后按小时自动重试，数据补齐后继续"),
+    page.getByText("自动任务仅在所属夜间窗口重试；手动补跑沿用原任务继续"),
   ).toBeVisible();
   await expect(page.getByText("LegacyFailureFixture")).toBeVisible();
   await expect(

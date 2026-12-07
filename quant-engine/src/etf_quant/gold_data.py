@@ -6,6 +6,7 @@ import hashlib
 import io
 import itertools
 import json
+import os
 import platform
 import re
 import subprocess
@@ -21,7 +22,7 @@ BENCHMARK = "SGE_AU9999_CLOSE"
 SGE_URL = "https://www.sge.com.cn/graph/Dailyhq"
 SGE_PAGE = "https://www.sge.com.cn/sjzx/mrhq"
 WORLD_BANK_PAGE = "https://www.worldbank.org/en/research/commodity-markets"
-# Windows固定使用系统原生公开HTTP客户端；不在403后切换身份或处理任何安全挑战。
+# Windows或明确配置本机PowerShell的WSL固定使用原生公开HTTP客户端，不在403后切换客户端。
 SGE_WINDOWS_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -113,7 +114,7 @@ def fetch_sge(client, transport):
         try:
             result = subprocess.run(
                 [
-                    "powershell.exe",
+                    os.environ.get("ETF_SGE_POWERSHELL") or "powershell.exe",
                     "-NoLogo",
                     "-NoProfile",
                     "-NonInteractive",
@@ -357,7 +358,8 @@ def sync_gold(request: GoldSyncRequest):
         for series_id in SERIES:
             transport = (
                 "WINDOWS_INVOKE_WEBREQUEST"
-                if series_id == BENCHMARK and platform.system() == "Windows"
+                if series_id == BENCHMARK
+                and (platform.system() == "Windows" or os.environ.get("ETF_SGE_POWERSHELL"))
                 else "HTTPX"
             )
             try:

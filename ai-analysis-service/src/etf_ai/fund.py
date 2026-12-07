@@ -22,6 +22,7 @@ from etf_ai.fund_identity import (
 )
 from etf_ai.model_settings import ModelSelection
 from etf_ai.providers import Settings
+from etf_ai.relevance import official_rate_targets
 from etf_ai.schemas import NewsItem
 
 DOMAIN = "FUND_NAV_RESEARCH"
@@ -130,7 +131,12 @@ def _select(request):
             "007169": r"国开|债券|利率|降息|收益率曲线|政策性金融债",
             "008701": r"黄金|金价|贵金属|黄金储备|人民币汇率|美元汇率",
         }
-        if not re.search(terms[request.fund_code], text, re.IGNORECASE):
+        scope = official_rate_targets(item)
+        matches = (
+            request.fund_code in scope if scope is not None
+            else re.search(terms[request.fund_code], text, re.IGNORECASE)
+        )
+        if not matches:
             reason = reason or "NO_FUND_ASSET_RELEVANCE"
         if item.content_sha256 in seen:
             reason = reason or "DUPLICATE_CONTENT"

@@ -97,6 +97,27 @@ WHERE task_type IN ('FORECAST_RUN','FORECAST_EVALUATE','FORECAST_PREPARE')
     } finally { Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue }
 }
 
+# 共享快照已有数据后，旧应用无法还原新预测依据；回退必须保留V20读取能力。
+# 调用方先停止应用，避免检查后又写入新引用；只查元数据，不备份或改写数据库。
+function Assert-ForecastSnapshotRollback([string]$Root, [string]$TargetRelease) {
+    if (Test-Path "$Root\releases\$TargetRelease\database\migrations\V20__shared_forecast_inputs.sql") { return }
+    Read-Environment $Root
+    $env:PGPASSWORD = $env:ETF_DB_PASSWORD
+    try {
+        $psql = "$Root\runtime\pgsql\bin\psql.exe"
+        $arguments = @('-h','127.0.0.1','-p','55432','-U','etf_app','-d','etf_quant_lab','-X','-w','-A','-t','-v','ON_ERROR_STOP=1')
+        $exists = & $psql @arguments -c "select to_regclass('public.forecast_input_snapshot') is not null"
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot verify snapshot compatibility; rollback refused.' }
+        if (($exists -join '').Trim() -eq 't') {
+            $used = & $psql @arguments -c 'select exists(select 1 from forecast_input_snapshot)'
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot verify snapshot usage; rollback refused.' }
+            if (($used -join '').Trim() -eq 't') {
+                throw 'Rollback target cannot read shared forecast inputs. Use a V20-compatible release; database retained.'
+            }
+        }
+    } finally { Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue }
+}
+
 function Wait-QuantReady([int]$Seconds = 120) {
     # Windows服务显示Running时子进程可能仍在导入模型库；等真正健康后才启动任务工作线程。
     $deadline = (Get-Date).AddSeconds($Seconds)

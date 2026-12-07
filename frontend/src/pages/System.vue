@@ -15,6 +15,34 @@ const agentTokens = ref<Row[]>([]);
 const tokenName = ref("");
 const tokenDays = ref(30);
 const createdToken = ref("");
+const nightlyBusy = ref(false);
+const nightlyResult = ref<Row | null>(null);
+/** 明确确认后补跑最近一晚；请求失败保留提示，避免自动重复提交收费任务。 */
+async function runNightly() {
+  try {
+    await ElMessageBox.confirm(
+      "将采集当前最近24小时资料，并补跑最近一晚尚未完成的任务。使用实际执行时间，已成功任务不重复；模型调用沿用现有每日预算。",
+      "补跑最近夜间任务",
+      {
+        confirmButtonText: "立即补跑",
+        cancelButtonText: "取消",
+        type: "warning",
+      },
+    );
+  } catch {
+    return;
+  }
+  nightlyBusy.value = true;
+  try {
+    await guarded(async () => {
+      nightlyResult.value = await api("/system/nightly/run", {});
+      ElMessage.success("补跑已提交，请查看下方任务执行状态");
+      await load();
+    });
+  } finally {
+    nightlyBusy.value = false;
+  }
+}
 /** 只加载令牌名称、期限和撤销状态。 */
 async function loadTokens() {
   agentTokens.value = await api("/agent-tokens");
@@ -236,7 +264,15 @@ onBeforeUnmount(() => clearInterval(timer));
         </div>
         <div class="toolbar" style="margin-top: 18px">
           <el-button @click="load">刷新状态</el-button>
+          <el-button type="primary" :loading="nightlyBusy" @click="runNightly"
+            >补跑最近夜间任务</el-button
+          >
         </div>
+        <p class="small muted">{{ system.schedule }}</p>
+        <p v-if="nightlyResult" role="status">
+          {{ nightlyResult.nightly_date }} 夜间批次已提交，本次放行
+          {{ nightlyResult.released }} 项；实际执行结果见下方任务列表。
+        </p>
       </section>
     </div>
     <section class="panel">
@@ -278,7 +314,7 @@ onBeforeUnmount(() => clearInterval(timer));
                 v-if="scope.row.task_type === 'FORWARD_EOD'"
                 class="small muted"
               >
-                当日交易时段结束后按小时自动重试，数据补齐后继续
+                自动任务仅在所属夜间窗口重试；手动补跑沿用原任务继续
               </div>
             </template>
           </template></el-table-column

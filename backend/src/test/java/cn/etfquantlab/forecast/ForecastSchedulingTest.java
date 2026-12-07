@@ -69,12 +69,12 @@ class ForecastSchedulingTest {
         when(market.tradingDayStatus(day)).thenReturn(true);
         when(dates.latestExpected(any())).thenReturn(day);
         new DailyScheduler(tasks, dates, store, market, true)
-                .schedule(Instant.parse("2026-10-28T10:00:00Z"));
+                .schedule(Instant.parse("2026-10-28T15:00:00Z"));
         var order = inOrder(tasks);
         for (String asset : List.of("510300", "510500", "159915")) {
             for (String action : List.of("SYNC", "TRAIN")) {
                 order.verify(tasks)
-                        .enqueue(
+                        .enqueueNightly(
                                 eq("FORECAST_PREPARE"),
                                 argThat(
                                         payload ->
@@ -85,12 +85,14 @@ class ForecastSchedulingTest {
                                                                 .equals(
                                                                         payload.path("target")
                                                                                 .asText())),
-                                anyString());
+                                anyString(),
+                                eq(day));
             }
-            order.verify(tasks).enqueueForecast(asset, "ETF_FORWARD_OPEN", 1, "market:" + day);
+            order.verify(tasks)
+                    .enqueueNightlyForecast(asset, "ETF_FORWARD_OPEN", 1, "market:" + day, day);
             for (int horizon : List.of(20, 60)) {
                 order.verify(tasks)
-                        .enqueue(
+                        .enqueueNightly(
                                 eq("FORECAST_PREPARE"),
                                 argThat(
                                         payload ->
@@ -105,13 +107,15 @@ class ForecastSchedulingTest {
                                                                 .equals(
                                                                         payload.path("action")
                                                                                 .asText())),
-                                anyString());
+                                anyString(),
+                                eq(day));
                 order.verify(tasks)
-                        .enqueueForecast(asset, "ETF_CLOSE_RETURN", horizon, "market:" + day);
+                        .enqueueNightlyForecast(
+                                asset, "ETF_CLOSE_RETURN", horizon, "market:" + day, day);
             }
         }
-        verify(tasks, never()).enqueue(eq("EOD"), any(), anyString());
-        verify(tasks, never()).enqueue(eq("TRAIN"), any(), anyString());
+        verify(tasks, never()).enqueueNightly(eq("EOD"), any(), anyString(), any());
+        verify(tasks, never()).enqueueNightly(eq("TRAIN"), any(), anyString(), any());
     }
 
     /** 模型训练历史不足只使量化缺模型，不能禁止独立DeepSeek进入统一批次。 */
@@ -124,27 +128,33 @@ class ForecastSchedulingTest {
         for (String asset : FundResearchService.CODES)
             when(funds.observations(asset)).thenReturn(List.of());
         new FundScheduler(tasks, funds, store, true)
-                .schedule(Instant.parse("2026-10-28T13:00:00Z"));
+                .schedule(Instant.parse("2026-10-28T15:00:00Z"));
         for (String asset : FundResearchService.CODES)
             for (int horizon : List.of(20, 60)) {
                 verify(tasks)
-                        .enqueueForecast(
-                                eq(asset), eq("FUND_NAV_CHANGE"), eq(horizon), anyString());
+                        .enqueueNightlyForecast(
+                                eq(asset), eq("FUND_NAV_CHANGE"), eq(horizon), anyString(), any());
             }
         for (String asset : FundResearchService.CODES)
-            verify(tasks).enqueueForecast(eq(asset), eq("FUND_NAV_UP"), eq(5), anyString());
-        verify(tasks, never()).enqueue(eq("FUND_TRAIN"), any(), anyString());
+            verify(tasks)
+                    .enqueueNightlyForecast(
+                            eq(asset), eq("FUND_NAV_UP"), eq(5), anyString(), any());
+        verify(tasks, never()).enqueueNightly(eq("FUND_TRAIN"), any(), anyString(), any());
         GoldService gold = mock(GoldService.class);
         when(gold.enabled()).thenReturn(true);
         when(gold.readyForResearch()).thenReturn(false);
-        new GoldScheduler(tasks, store, gold, true, "21:00", "22:30", "MONDAY")
+        new GoldScheduler(tasks, store, gold, true, "MONDAY")
                 .schedule(Instant.parse("2026-10-28T15:00:00Z"));
         for (int horizon : List.of(63, 126)) {
             verify(tasks)
-                    .enqueueForecast(
-                            eq("Au99.99"), eq("GOLD_BENCHMARK_RETURN"), eq(horizon), anyString());
+                    .enqueueNightlyForecast(
+                            eq("Au99.99"),
+                            eq("GOLD_BENCHMARK_RETURN"),
+                            eq(horizon),
+                            anyString(),
+                            any());
         }
-        verify(tasks, never()).enqueue(eq("GOLD_TRAIN"), any(), anyString());
+        verify(tasks, never()).enqueueNightly(eq("GOLD_TRAIN"), any(), anyString(), any());
     }
 
     /** 黄金单资产批次按run_id识别，白天等待且夜间必须在同步/训练之后执行。 */

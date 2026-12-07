@@ -1,0 +1,31 @@
+#!/bin/sh
+# 先使用从旧站点安全迁移的有效证书；临近到期后为 ETF 独立申请/续期。
+set -eu
+umask 077
+etf_tls=/etc/nginx/ssl/ETF_PUBLIC_DOMAIN
+etf_live=/etc/letsencrypt-etf/live/ETF_PUBLIC_DOMAIN
+
+# 30 天内到期才调用 CA，避免迁移时重复签发；失败由 systemd 标记，不更新旧证书。
+if /usr/bin/openssl x509 -in "$etf_tls/fullchain.pem" -noout -checkend 2592000 >/dev/null 2>&1; then
+    exit 0
+fi
+certbot certonly --non-interactive --agree-tos \
+    --register-unsafely-without-email --webroot \
+    --webroot-path /var/lib/letsencrypt-etf/webroot \
+    --config-dir /etc/letsencrypt-etf --work-dir /var/lib/letsencrypt-etf/work \
+    --logs-dir /var/log/letsencrypt-etf \
+    --cert-name ETF_PUBLIC_DOMAIN --domain ETF_PUBLIC_DOMAIN \
+    --key-type ecdsa --force-renewal --quiet
+/usr/bin/openssl x509 -in "$etf_live/fullchain.pem" -noout -checkhost ETF_PUBLIC_DOMAIN >/dev/null
+/usr/bin/openssl x509 -in "$etf_live/fullchain.pem" -noout -checkend 86400 >/dev/null
+
+# 保留上一组证书作本次替换回退；只有 Nginx 配置检验通过才平滑重载。
+install -m 0600 "$etf_tls/fullchain.pem" "$etf_tls/fullchain.pem.previous"
+install -m 0600 "$etf_tls/privkey.pem" "$etf_tls/privkey.pem.previous"
+install -m 0600 "$etf_live/fullchain.pem" "$etf_tls/fullchain.pem"
+install -m 0600 "$etf_live/privkey.pem" "$etf_tls/privkey.pem"
+if ! /usr/sbin/nginx -t || ! systemctl reload nginx; then
+    install -m 0600 "$etf_tls/fullchain.pem.previous" "$etf_tls/fullchain.pem"
+    install -m 0600 "$etf_tls/privkey.pem.previous" "$etf_tls/privkey.pem"
+    exit 1
+fi

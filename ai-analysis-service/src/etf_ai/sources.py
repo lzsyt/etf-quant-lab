@@ -4,6 +4,7 @@ import hashlib
 import re
 import time
 from datetime import UTC, datetime, timedelta
+from html import escape
 from urllib.parse import urljoin, urlparse
 from urllib.robotparser import RobotFileParser
 
@@ -15,6 +16,8 @@ from etf_ai.news import BEIJING, make_item, safe_url
 USER_AGENT = "ETFQuantLab/2.1 Research"
 MAX_ARTICLES = 5
 MAX_CONTENT = 6000
+# 每晚只取本次采集时刻之前24小时；来源停更状态仍沿用独立的7天健康阈值。
+NEWS_LOOKBACK = timedelta(hours=24)
 SOURCE_SECONDS = 40
 BATCH_SECONDS = 135
 CSRC_API = (
@@ -58,6 +61,24 @@ SOURCES = (
         "kind": "MOF",
         "policy_url": "https://www.mof.gov.cn/zhengwuxinxi/caizhengxinwen/",
         "policy_basis": "官网页脚允许注明来源转载，仅同域官方内容及有限摘录",
+    },
+    {
+        "source": "MOF_SHORT_TREASURY",
+        "name": "财政部债务管理司短期国债公告",
+        "enabled": True,
+        "url": "https://zwgls.mof.gov.cn/ywgg/",
+        "kind": "MOF_SHORT_TREASURY",
+        "policy_url": "https://zwgls.mof.gov.cn/ywgg/",
+        "policy_basis": "财政部官网允许注明来源转载；仅选财政部自己的短期国债发行或招标公告",
+    },
+    {
+        "source": "FED_FOMC",
+        "name": "美联储公开市场委员会利率决议与纪要",
+        "enabled": True,
+        "url": "https://www.federalreserve.gov/feeds/press_monetary.xml",
+        "kind": "FED_FOMC",
+        "policy_url": "https://www.federalreserve.gov/disclaimer.htm",
+        "policy_basis": "理事会自行发布且无另行权利声明的文字可署名使用；仅收FOMC官方决议、会议纪要中的政策利率原文",
     },
     {
         "source": "PBOC",
@@ -260,6 +281,12 @@ def _check_robots(client, source, deadline):
         target = response.headers.get("location", "").rstrip("/")
         if target in ("http://www.csrc.gov.cn", "https://www.csrc.gov.cn"):
             return None, "NOT_PROVIDED_HOME_REDIRECT"
+    # 债务管理司把不存在的文件统一指向财政部的固定404页；不跟随降级或任意跳转。
+    if source["source"] == "MOF_SHORT_TREASURY" and response.status_code == 302:
+        if response.headers.get("location") in (
+            "http://www.mof.gov.cn/404.htm", "https://www.mof.gov.cn/404.htm"
+        ):
+            return None, "NOT_PROVIDED_OFFICIAL_404_REDIRECT"
     if response.status_code != 200:
         raise SourceError("ROBOTS_UNAVAILABLE_HTTP_" + str(response.status_code))
     if "<html" in response.text.lower():
@@ -287,7 +314,7 @@ def _article_item(source, title, body, url, raw_date, fetched, time_basis):
     published, precision = source_date(raw_date, observed_at=fetched)
     if published > fetched:
         raise SourceError("NOT_YET_AVAILABLE")
-    if published < fetched - timedelta(days=7):
+    if published < fetched - NEWS_LOOKBACK:
         raise SourceError("STALE_NEWS")
     body = text_content(body)
     if not title or not body:
@@ -337,7 +364,7 @@ def _collect_csrc(client, source, fetched, deadline, audit, robots):
             source_published, source_precision = source_date(raw_date)
             _record_latest(audit, source_published, source_precision)
             published, _ = source_date(raw_date, observed_at=fetched)
-            if published < fetched - timedelta(days=7):
+            if published < fetched - NEWS_LOOKBACK:
                 raise SourceError("STALE_NEWS")
             if published > fetched:
                 raise SourceError("NOT_YET_AVAILABLE")
@@ -377,6 +404,26 @@ def _record_latest(audit, published, precision="SOURCE_TIMESTAMP"):
         audit["source_updated_precision"] = precision
 
 
+def _short_treasury_text(body, title):
+    """筛选一年内按天或一至三年期的本期国债，合并段内标签，保留利率小数。"""
+    paragraphs = [p.get_text(strip=True) for p in body.select("p")]
+    text = " ".join(p for p in paragraphs if p)
+    if not text:
+        raise SourceError("STRUCTURE_CHANGED")
+    term = re.search(
+        r"(?:本期国债|本次(?:续?发行)?国债)(?:的)?(?:期限为?|为(?:期限)?)(\d+|[一二三])([天年])",
+        re.sub(r"\s+", "", text),
+    )
+    if not title or "国债" not in title or term is None:
+        raise SourceError("OUTSIDE_SOURCE_SCOPE")
+    number, unit = term.groups()
+    chinese = {"一": 1, "二": 2, "三": 3}
+    value = chinese[number] if number in chinese else int(number)
+    if not 0 < value <= (366 if unit == "天" else 3):
+        raise SourceError("OUTSIDE_SOURCE_SCOPE")
+    return escape(text)
+
+
 def _collect_html(client, source, fetched, deadline, audit, robots):
     """只读取一个公开列表及最多五个同域详情；跨子域不隐式扩展授权来源。"""
     _respect_crawl_delay(robots, deadline)
@@ -409,8 +456,10 @@ def _collect_html(client, source, fetched, deadline, audit, robots):
     for url, listed_date, listed_title in candidates:
         try:
             listed, _ = source_date(listed_date)
+            if listed.date() > fetched.astimezone(BEIJING).date():
+                raise SourceError("NOT_YET_AVAILABLE")
             _record_latest(audit, listed, "DATE_CONSERVATIVE_END_OF_DAY")
-            if listed < fetched - timedelta(days=7):
+            if listed < fetched - NEWS_LOOKBACK:
                 raise SourceError("STALE_NEWS")
             if urlparse(url).hostname != urlparse(source["url"]).hostname:
                 raise SourceError("SOURCE_HOST_NOT_APPROVED")
@@ -446,11 +495,15 @@ def _collect_html(client, source, fetched, deadline, audit, robots):
                 raise SourceError("THIRD_PARTY_RIGHTS_UNVERIFIED")
             title_meta = article.find("meta", attrs={"name": "ArticleTitle"})
             title = title_meta.get("content") if title_meta else listed_title
+            article_text = (
+                _short_treasury_text(body, title)
+                if source["kind"] == "MOF_SHORT_TREASURY" else str(body)
+            )
             items.append(
                 _article_item(
                     source,
                     title,
-                    str(body),
+                    article_text,
                     url,
                     raw_date,
                     fetched,
@@ -513,6 +566,10 @@ def collect_official_news(transport=None, now=None, enrich=True):
                     from etf_ai.fund_disclosures import collect_chinaamc
 
                     collector = collect_chinaamc
+                elif source["kind"] == "FED_FOMC":
+                    from etf_ai.fed_releases import collect_fomc
+
+                    collector = collect_fomc
                 else:
                     collector = (
                         _collect_csrc if source["kind"] == "CSRC" else _collect_html
@@ -529,6 +586,7 @@ def collect_official_news(transport=None, now=None, enrich=True):
                         "SOURCE_HOST_NOT_APPROVED",
                         "NOT_YET_AVAILABLE",
                         "THIRD_PARTY_RIGHTS_UNVERIFIED",
+                        "OUTSIDE_SOURCE_SCOPE",
                     )
                 ]
                 if found:

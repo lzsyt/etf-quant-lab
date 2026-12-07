@@ -14,9 +14,15 @@ import cn.etfquantlab.prediction.PredictionService;
 import cn.etfquantlab.research.ResearchReportService;
 import cn.etfquantlab.strategy.ResearchService;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import jakarta.annotation.PreDestroy;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -132,6 +138,20 @@ public class TaskService {
                                             (rs, row) -> rs.getObject(1, UUID.class),
                                             businessKey);
                             if (!found.isEmpty()) {
+                                // 月/周任务可沿用原业务键，但只在新一晚重新排队时更新领取日期。
+                                // 已完成或仍在执行的任务不能被轮询改写，更不能重复收费。
+                                if (payload.hasNonNull("nightly_date")) {
+                                    store.db.update(
+                                            "update task_execution set request=(request - 'manual_nightly') || ?::jsonb,updated_at=now()"
+                                                    + " where id=? and status in ('QUEUED','WAITING_DATA','FAILED')"
+                                                    + " and request->>'nightly_date' is distinct from ?",
+                                            store.encode(
+                                                    Map.of(
+                                                            "nightly_date",
+                                                            payload.path("nightly_date").asText())),
+                                            found.get(0),
+                                            payload.path("nightly_date").asText());
+                                }
                                 if (List.of("FUND_TRAIN", "FUND_FORECAST").contains(type)
                                         && funds != null) {
                                     store.db.update(
@@ -184,6 +204,19 @@ public class TaskService {
         return Map.of("id", id, "business_key", businessKey);
     }
 
+    /** 夜间自动任务在原请求中记录所属日期，不增加表结构或改变人工任务。 */
+    public Map<String, Object> enqueueNightly(
+            String type, JsonNode payload, String key, LocalDate day) {
+        ObjectNode request = payload.deepCopy();
+        request.put("nightly_date", day.toString());
+        return enqueue(type, request, key);
+    }
+
+    /** 三个领域共用同一日采集键；队列保证采集成功入库后才领取分析任务。 */
+    public void enqueueNightlyNews(LocalDate day) {
+        enqueueNightly("NEWS_COLLECT", store.json.createObjectNode(), "nightly-news:" + day, day);
+    }
+
     /** 运行中的旧任务在租约过期后恢复；业务持久化还需各自执行幂等保护。 */
     @Scheduled(
             fixedDelayString = "${etf.worker-delay:2000}",
@@ -192,9 +225,11 @@ public class TaskService {
         consume(Instant.now());
     }
 
-    /** 显式时钟仅用于黄金时段门禁；数据库租约仍以数据库当前时间计算。 */
+    /** 自动任务只在所属夜晚23点至次日6点领取，白天和过期批次均不补跑。 */
     public synchronized void consume(Instant scheduledAt) {
-        int hour = scheduledAt.atZone(java.time.ZoneId.of("Asia/Shanghai")).getHour();
+        var local = scheduledAt.atZone(java.time.ZoneId.of("Asia/Shanghai"));
+        int hour = local.getHour();
+        LocalDate nightlyDay = hour < 6 ? local.toLocalDate().minusDays(1) : local.toLocalDate();
         UUID lease = UUID.randomUUID();
         JsonNode task;
         try {
@@ -211,18 +246,37 @@ public class TaskService {
                                                         + " and updated_at<now()-interval '5 minutes'))"
                                                         // 定投比较已下线，历史任务原样保留且不再领取。
                                                         + " and task_type<>'FUND_COMPARE'"
+                                                        // 人工任务不带夜间日期；自动任务不能在白天恢复租约或重试。
+                                                        + " and (t.request->>'nightly_date' is null or (("
+                                                        + "t.request->>'manual_nightly'='true' or (?"
+                                                        + " and t.request->>'nightly_date'=?))"
+                                                        + " and (t.task_type='NEWS_COLLECT' or exists ("
+                                                        + "select 1 from task_execution n where n.business_key="
+                                                        + "'NEWS_COLLECT:nightly-news:' || (t.request->>'nightly_date')"
+                                                        + " and n.status='SUCCEEDED'))))"
                                                         // 统一黄金与原黄金同序等待同步/训练，避免抢跑后消耗周预测键。
                                                         + " and (not "
                                                         + GOLD_TASK
                                                         + " or ?)"
                                                         + " and (not "
                                                         + GOLD_TASK
-                                                        + " or ?)"
+                                                        + " or ? or t.request->>'manual_nightly'='true')"
                                                         + " order by case when "
                                                         + GOLD_TASK
-                                                        + " then 1 else 0 end,"
-                                                        + "updated_at limit 1 for update skip locked",
+                                                        + " then 1 else 0 end,updated_at,"
+                                                        // 同批原子入队的时间相同，必须显式保证同步/训练在预测之前。
+                                                        + "case when t.request->>'nightly_date' is null then 0"
+                                                        + " when t.task_type='NEWS_COLLECT' then 0"
+                                                        + " when t.task_type in ('MARKET_SYNC','FORWARD_EOD','EOD','FUND_NAV','GOLD_SYNC')"
+                                                        + " or (t.task_type='FORECAST_PREPARE' and t.request->>'action'='SYNC') then 1"
+                                                        + " when t.task_type in ('TRAIN','FUND_TRAIN',"
+                                                        + "'GOLD_TRAIN','FORECAST_PREPARE') then 2"
+                                                        + " when t.task_type in ('FORECAST_EVALUATE',"
+                                                        + "'FUND_EVALUATE','GOLD_EVALUATE') then 4"
+                                                        + " else 3 end limit 1 for update skip locked",
                                                 (rs, row) -> store.decode(rs.getString(1)),
+                                                hour == 23 || hour < 6,
+                                                nightlyDay.toString(),
                                                 gold != null && gold.enabled(),
                                                 hour >= 20 || hour < 6);
                                 if (tasks.isEmpty()) {
@@ -260,9 +314,15 @@ public class TaskService {
                                 research.backtest(payload, task.path("business_key").asText());
                         case "MARKET_SYNC" ->
                                 market.sync(store.json.convertValue(payload, Map.class));
-                        case "EOD" -> daily.run();
+                        case "EOD" ->
+                                payload.hasNonNull("nightly_date")
+                                        ? daily.run(Instant.now(), false)
+                                        : daily.run();
                         case "FORWARD_INIT" -> forward.run(true);
-                        case "FORWARD_EOD" -> forward.run(false);
+                        case "FORWARD_EOD" ->
+                                payload.hasNonNull("nightly_date")
+                                        ? forward.run(false, false)
+                                        : forward.run(false);
                         case "FORECAST_RUN" -> executeForecast(payload, id);
                         case "FORECAST_EVALUATE" -> forecastRuns.evaluate(payload);
                         case "FORECAST_PREPARE" -> forecastPreparation.execute(payload);
@@ -369,7 +429,7 @@ public class TaskService {
             return result;
         }
         Instant now = Instant.now();
-        boolean available = false;
+        List<String> evidence = new ArrayList<>();
         for (JsonNode item : result.path("items")) {
             if ("REAL".equals(item.path("nature").asText())
                     && item.path("publication_verified").asBoolean(false)
@@ -381,16 +441,25 @@ public class TaskService {
                     && !java.time.OffsetDateTime.parse(item.path("fetched_at").asText())
                             .toInstant()
                             .isAfter(now)) {
-                available = true;
-                break;
+                // 内容和发布时间决定一次材料更新；重抓时间、响应顺序不制造新预测批次。
+                evidence.add(
+                        store.encode(
+                                List.of(
+                                        item.path("id").asText(),
+                                        item.path("content_sha256").asText(),
+                                        item.path("source_url").asText(),
+                                        item.path("title").asText(),
+                                        item.path("summary").asText(),
+                                        item.path("published_at").asText())));
             }
         }
-        if (available) {
+        if (!evidence.isEmpty()) {
+            String evidenceKey = newsEvidenceKey(evidence);
             for (String code : FundResearchService.CODES) {
                 if (unifiedEnabled()) {
-                    enqueueForecast(code, "FUND_NAV_UP", 5, "news:" + taskId);
+                    enqueueForecast(code, "FUND_NAV_UP", 5, evidenceKey);
                     for (int horizon : List.of(20, 60))
-                        enqueueForecast(code, "FUND_NAV_CHANGE", horizon, "news:" + taskId);
+                        enqueueForecast(code, "FUND_NAV_CHANGE", horizon, evidenceKey);
                     continue;
                 }
                 enqueue(
@@ -400,6 +469,19 @@ public class TaskService {
             }
         }
         return result;
+    }
+
+    /** 持久业务键跨轮询与重启去重；新内容或修订仍产生新键，失败任务沿用原队列恢复规则。 */
+    private String newsEvidenceKey(List<String> evidence) {
+        String canonical = store.encode(evidence.stream().distinct().sorted().toList());
+        try {
+            byte[] hash =
+                    MessageDigest.getInstance("SHA-256")
+                            .digest(canonical.getBytes(StandardCharsets.UTF_8));
+            return "news-evidence:" + HexFormat.of().formatHex(hash);
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException("SHA256_UNAVAILABLE", impossible);
+        }
     }
 
     /** 调度使用与手动请求相同的执行入口，各领域不再拥有独立收费预测链。 */
@@ -418,6 +500,19 @@ public class TaskService {
                 key + ":" + asset + ":" + target + ":" + horizon);
     }
 
+    /** 夜间预测沿用原组合业务键，并将消费时段传递给后续评价任务。 */
+    public void enqueueNightlyForecast(
+            String asset, String target, int horizon, String key, LocalDate day) {
+        enqueueNightly(
+                "FORECAST_RUN",
+                store.json.valueToTree(
+                        Map.of(
+                                "asset", asset, "target", target, "horizon", horizon, "mode",
+                                "REAL")),
+                key + ":" + asset + ":" + target + ":" + horizon,
+                day);
+    }
+
     /** 调度任务首次执行再建立批次；任务重试以原任务ID保持幂等。 */
     private JsonNode executeForecast(JsonNode payload, UUID taskId) {
         UUID runId;
@@ -430,7 +525,20 @@ public class TaskService {
         JsonNode result = forecastRuns.execute(runId);
         // 个体仍被有效租约持有时保留父任务恢复入口，不能提前结束任务或评价。
         if ("RUNNING".equals(result.path("status").asText())) return result;
-        enqueue("FORECAST_EVALUATE", result.path("request"), "after-run:" + runId);
+        if (payload.hasNonNull("nightly_date")) {
+            // 人工补跑派生的评价继续使用同批许可，不得在白天被自动时段门禁留住。
+            var evaluation = (ObjectNode) result.path("request").deepCopy();
+            if (payload.path("manual_nightly").asBoolean(false)) {
+                evaluation.put("manual_nightly", true);
+            }
+            enqueueNightly(
+                    "FORECAST_EVALUATE",
+                    evaluation,
+                    "after-run:" + runId,
+                    LocalDate.parse(payload.path("nightly_date").asText()));
+        } else {
+            enqueue("FORECAST_EVALUATE", result.path("request"), "after-run:" + runId);
+        }
         return result;
     }
 
